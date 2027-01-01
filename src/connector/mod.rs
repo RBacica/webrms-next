@@ -42,6 +42,22 @@ pub trait Connector: Send + Sync {
     /// since = YYYY-MM-DD ('' = full history).
     async fn pull_basket(&self, branch_id: i32, since: &str) -> anyhow::Result<LiveBasket>;
     async fn pull_sales(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveSaleLine>>;
+    /// Bounded re-pull of sale lines by business date, ignoring the incremental
+    /// high-water mark (which only moves forward, so rows ingested before a pull
+    /// fix keep their old figures forever).
+    ///
+    /// Driven by `TransLines`, not `ItemMovement`: the latter has no row for
+    /// ~1.9% of sale lines (December 2026: 2,288 lines, $57,820.58 — real lines
+    /// with UPCs), so an `ItemMovement`-driven re-pull cannot fully reconcile.
+    /// `after` is the keyset cursor `branch|transno|station|line`, "" to start —
+    /// `TransLines` has no surrogate id, so the natural key is the cursor.
+    async fn pull_sales_window(
+        &self,
+        from: &str,
+        to: &str,
+        after: &str,
+        limit: i64,
+    ) -> anyhow::Result<PullResult<LiveSaleLine>>;
     async fn pull_receipts(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveReceipt>>;
     async fn pull_ap(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveApInvoice>>;
     async fn pull_promos(&self) -> anyhow::Result<Vec<LivePromoRule>>;

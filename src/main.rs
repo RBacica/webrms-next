@@ -28,6 +28,22 @@ enum Commands {
         /// Connector source name (new-hos | old-hos | bos)
         source: String,
     },
+    /// Repair history: re-pull sales for a date range, ignoring the incremental
+    /// high-water mark. That mark only moves forward, so rows ingested before a
+    /// pull fix keep the old figures forever — the December 2026 revenue defect
+    /// is still live on any instance seeded before the fix. Clears the window
+    /// first (sales_daily is an ADD aggregate), so it is idempotent and re-runnable.
+    Repull {
+        /// First date to re-pull (YYYY-MM-DD, inclusive).
+        #[arg(long)]
+        from: String,
+        /// Last date to re-pull (YYYY-MM-DD, inclusive).
+        #[arg(long)]
+        to: String,
+        /// Connector source name (new-hos | old-hos | bos).
+        #[arg(long, default_value = "new-hos")]
+        source: String,
+    },
     /// Diagnostics: DB integrity, connector reachability, sync lag (B3).
     Doctor,
     /// Backup data.db (VACUUM INTO) with keep-N retention (B2/O-9).
@@ -59,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Init => init().await,
         Commands::Service { action } => service(action).await,
         Commands::Seed { source } => seed(&source).await,
+        Commands::Repull { from, to, source } => repull(&from, &to, &source).await,
         Commands::Doctor => {
             init_tracing();
             let (cfg, _) = AppConfig::load()?;
@@ -416,6 +433,41 @@ async fn service(action: ServiceAction) -> anyhow::Result<()> {
 }
 
 /// Full connector seed: pull a live AKPOS system into the local DB (resumable).
+/// `repull` — bounded repair of `sales_daily` for a date window.
+async fn repull(from: &str, to: &str, source: &str) -> anyhow::Result<()> {
+    init_tracing();
+    let (cfg, _) = AppConfig::load()?;
+    if cfg.database.connection_string.is_empty() {
+        anyhow::bail!(
+            "no [database] connection_string configured — set it in config.toml to pull from a live system"
+        );
+    }
+    let data_dir = cfg.data_dir_abs();
+    std::fs::create_dir_all(&data_dir)?;
+    let pool = webrms_next::db::init_pool(&data_dir).await?;
+
+    // A repair rewrites money figures, so leave a rollback point (as seed does).
+    let backup = webrms_next::backup::create_backup(&data_dir, webrms_next::backup::DEFAULT_KEEP).await?;
+    println!("✓ pre-repull backup: {}", backup.display());
+
+    let conn = webrms_next::connector::hos::HosConnector::new(cfg.database.connection_string.clone());
+    println!("re-pulling sales {from}..{to} (source={source}) → {}\n", data_dir.display());
+    let lines = webrms_next::ingest::repull_sales_window(&pool, &conn, from, to).await?;
+
+    // Prove it from our own DB rather than trusting the pull's own count.
+    let (rev, cost, rows): (f64, f64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(revenue),0), COALESCE(SUM(cost_amount),0), COUNT(*) \
+         FROM sales_daily WHERE sale_date >= ?1 AND sale_date <= ?2",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_one(&pool)
+    .await?;
+    println!("✓ re-pulled {lines} sale lines");
+    println!("  local now: revenue {rev:.2}  cost {cost:.2}  rows {rows}");
+    Ok(())
+}
+
 async fn seed(source: &str) -> anyhow::Result<()> {
     init_tracing();
     let (cfg, _) = AppConfig::load()?;

@@ -139,28 +139,7 @@ pub async fn ingest_sales<C: Connector + ?Sized>(pool: &SqlitePool, conn: &C, so
         if n == 0 { break; }
         let mut tx = pool.begin().await?;
         for s in &batch.rows {
-            // aggregate into sales_daily (branch, upc, date)
-            let promo = if s.line_type == "S" { s.units } else { 0.0 };
-            let normal = if s.line_type == "N" { s.units } else { 0.0 };
-            sqlx::query(
-                "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, \
-                        promo_units, normal_units, promo_price, cost_amount, line_margin) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-                 ON CONFLICT(branch_id, upc, sale_date) DO UPDATE SET \
-                   units = units + excluded.units, \
-                   revenue = revenue + excluded.revenue, \
-                   promo_units = promo_units + excluded.promo_units, \
-                   normal_units = normal_units + excluded.normal_units, \
-                   cost_amount = cost_amount + excluded.cost_amount, \
-                   line_margin = line_margin + excluded.line_margin",
-            )
-            .bind(s.branch_id).bind(&s.upc).bind(&s.sale_date)
-            .bind(s.units).bind(s.revenue)
-            .bind(promo).bind(normal)
-            .bind(s.revenue / if s.units != 0.0 { s.units } else { 1.0 })
-            .bind(s.cost * s.units)
-            .bind(s.revenue - s.cost * s.units)
-            .execute(&mut *tx).await?;
+            apply_sale(&mut tx, s).await?;
         }
         if let Some(k) = &batch.next_key {
             set_hw(&mut tx, source, "sales", k).await?;
@@ -170,6 +149,95 @@ pub async fn ingest_sales<C: Connector + ?Sized>(pool: &SqlitePool, conn: &C, so
         tracing::info!("sales: +{n} (total {total})");
         if n < BATCH as usize { break; }
         hw.last_key = batch.next_key;
+    }
+    Ok(total)
+}
+
+/// Add one sale line into its `sales_daily` (branch, upc, date) bucket.
+///
+/// ADD semantics: each line contributes to the bucket. That is right for the
+/// incremental pull (each line is seen once) and it is why a re-pull must clear
+/// its window first — see `repull_sales_window`.
+async fn apply_sale(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    s: &crate::connector::LiveSaleLine,
+) -> anyhow::Result<()> {
+    let promo = if s.line_type == "S" { s.units } else { 0.0 };
+    let normal = if s.line_type == "N" { s.units } else { 0.0 };
+    sqlx::query(
+        "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, \
+                promo_units, normal_units, promo_price, cost_amount, line_margin) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(branch_id, upc, sale_date) DO UPDATE SET \
+           units = units + excluded.units, \
+           revenue = revenue + excluded.revenue, \
+           promo_units = promo_units + excluded.promo_units, \
+           normal_units = normal_units + excluded.normal_units, \
+           cost_amount = cost_amount + excluded.cost_amount, \
+           line_margin = line_margin + excluded.line_margin",
+    )
+    .bind(s.branch_id).bind(&s.upc).bind(&s.sale_date)
+    .bind(s.units).bind(s.revenue)
+    .bind(promo).bind(normal)
+    .bind(s.revenue / if s.units != 0.0 { s.units } else { 1.0 })
+    .bind(s.cost * s.units)
+    .bind(s.revenue - s.cost * s.units)
+    .execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Repair history: re-pull `sales_daily` for a date window, ignoring (and not
+/// advancing) the incremental high-water mark.
+///
+/// Why this exists: the incremental cursor only ever moves forward, so rows
+/// ingested before a pull fix keep the old figures forever — the December 2026
+/// revenue defect is still live on any instance that was seeded before the fix.
+/// The cursor cannot repair that; a bounded re-pull can.
+///
+/// Why it deletes first: `sales_daily` is an ADD aggregate, so re-pulling a
+/// window on top of the rows already there would double every figure. Clearing
+/// the window also makes the command idempotent — safe to re-run.
+///
+/// Driven by `TransLines` (see `Connector::pull_sales_window`), which recovers the
+/// ~1.9% of lines the `ItemMovement` join drops.
+pub async fn repull_sales_window<C: Connector + ?Sized>(
+    pool: &SqlitePool,
+    conn: &C,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<u64> {
+    let cleared = sqlx::query("DELETE FROM sales_daily WHERE sale_date >= ?1 AND sale_date <= ?2")
+        .bind(from)
+        .bind(to)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    tracing::info!("repull: cleared {cleared} sales_daily rows for {from}..{to}");
+
+    const REPULL_BATCH: i64 = 20_000;
+    let mut cursor = String::new();
+    let mut total: u64 = 0;
+    loop {
+        let batch = conn.pull_sales_window(from, to, &cursor, REPULL_BATCH).await?;
+        let n = batch.rows.len();
+        if n == 0 {
+            break;
+        }
+        let mut tx = pool.begin().await?;
+        for s in &batch.rows {
+            apply_sale(&mut tx, s).await?;
+        }
+        tx.commit().await?;
+        total += n as u64;
+        tracing::info!("repull: +{n} lines (total {total})");
+        // advance only on a genuine move, so a stuck cursor cannot spin forever
+        match batch.next_key {
+            Some(k) if k != cursor => cursor = k,
+            _ => break,
+        }
+        if n < REPULL_BATCH as usize {
+            break;
+        }
     }
     Ok(total)
 }
