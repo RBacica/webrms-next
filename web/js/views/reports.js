@@ -5,6 +5,8 @@
 // All read-only, date/branch aware.
 "use strict";
 
+import { costBasisLine } from "../cost-basis.js";
+
 const REPORTS = [
   { id: "ranking", label: "Store Ranking" },
   { id: "daily", label: "Daily Sales" },
@@ -129,6 +131,9 @@ export async function render(el, { API, SERVER }) {
         }
         case "stock": {
           const d = await API.get(`/api/reports/stock${branchQ()}`);
+          // The figure below is our receipt-derived cost, not the POS master.
+          // Label it — an unlabelled basis is how the original confusion started.
+          const basis = await costBasisLine(API);
           const flat = [];
           d.forEach((dept) => dept.products.forEach((p) => flat.push([p.upc, p.name, dept.dept_name, p.on_hand, `$${p.retail_value}`, `$${p.cost_value}`, p.units_30])));
           lastData = { head: ["UPC", "Product", "Dept", "OnHand", "Retail", "Cost", "30d units"], rows: flat };
@@ -140,6 +145,7 @@ export async function render(el, { API, SERVER }) {
               <div class="stat"><span class="stat-val">${fmt$(agg((x) => x.gp_value))}</span><span class="stat-lbl">GP</span></div>
               <div class="stat"><span class="stat-val">${agg((x) => x.units)}</span><span class="stat-lbl">Units on hand</span></div>
             </div>
+            ${basis}
             ${d.map((dept) => `<div class="panel" style="margin-bottom:8px">
               <h4>${esc(dept.dept_name)} <span class="muted">· ${dept.items} items · retail ${fmt$(dept.retail_value)} · cost ${fmt$(dept.cost_value)}</span></h4>
               <div class="table-wrap"><table><thead><tr><th>UPC</th><th>Product</th><th class="num">OnHand</th><th class="num">Retail $</th><th class="num">Cost $</th><th class="num">30d units</th></tr></thead>

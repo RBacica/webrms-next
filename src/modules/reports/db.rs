@@ -364,18 +364,37 @@ pub async fn overview(pool: &SqlitePool, branch: Option<i64>) -> anyhow::Result<
 
     // stock snapshot (latest per UPC across branches, or branch-scoped)
     let (stock_items, stock_value, stockout, retail_value, low_stock) = {
+        // Stock value on OUR receipt-derived cost (item_cost), not the POS master
+        // cost: the master disagrees with the item's own invoices for 268 of the
+        // 2,161 stocked items that have receipt history at one branch. Items with
+        // no stock row at this branch have no item_cost row either, so they fall
+        // back to the master — but their on-hand quantity is 0, so they carry no
+        // value either way.
+        // NOTE the subquery groups by upc and SUMS the quantity. It used to be
+        // `GROUP BY upc, qty`, which collapsed branches holding the SAME quantity
+        // of a UPC into one row — 4,198 of 17,235 (upc, qty) pairs on the real
+        // data sit at more than one branch, and $417,560 (12%) of stock value
+        // vanished from this figure while the Stock report showed it. Counts are
+        // now per item, not per (item, quantity) pair.
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT COUNT(*), CAST(COALESCE(SUM(x.qty * COALESCE(i.cost, 0)), 0) AS REAL), \
+            "SELECT COUNT(*), CAST(COALESCE(SUM(x.qty * COALESCE(ic.unit_cost, i.cost, 0)), 0) AS REAL), \
                     SUM(CASE WHEN x.qty <= 0 THEN 1 ELSE 0 END), \
                     CAST(COALESCE(SUM(x.qty * COALESCE(i.price1, 0)), 0) AS REAL), \
                     SUM(CASE WHEN x.qty > 0 AND x.qty <= 3 THEN 1 ELSE 0 END) \
-             FROM (SELECT upc, qty FROM stock_current",
+             FROM (SELECT upc, SUM(qty) AS qty FROM stock_current",
         );
         if let Some(b) = branch {
             qb.push(" WHERE branch_id = ").push_bind(b);
         }
-        qb.push(" GROUP BY upc, qty) x \
-                 LEFT JOIN items i ON i.upc = x.upc");
+        // The join key is the same branch as the stock filter; across branches the
+        // group row (0) is the figure weighted by each branch's quantity.
+        qb.push(" GROUP BY upc) x \
+                 LEFT JOIN items i ON i.upc = x.upc \
+                 LEFT JOIN item_cost ic ON ic.upc = x.upc AND ic.branch_id = ");
+        match branch {
+            Some(b) => { qb.push_bind(b); }
+            None => { qb.push("0"); }
+        }
         let row: (i64, f64, i64, f64, i64) = qb.build_query_as().fetch_one(pool).await?;
         row
     };
@@ -628,12 +647,13 @@ pub async fn stock_valuation(pool: &SqlitePool, branch: Option<i64>) -> anyhow::
     let items: Vec<(String, String, String, f64, f64, f64)> = if let Some(b) = branch {
         sqlx::query_as(
             "SELECT i.upc, COALESCE(i.description,''), COALESCE(d.name,''), \
-                    CAST(COALESCE(NULLIF(i.cost,0), i.cost_ave, i.purchase_cost, 0) AS REAL), \
+                    CAST(COALESCE(ic.unit_cost, NULLIF(i.cost,0), i.cost_ave, i.purchase_cost, 0) AS REAL), \
                     CAST(COALESCE(i.price1,0) AS REAL), \
                     CAST(COALESCE(sc.qty,0) AS REAL) \
              FROM items i \
              LEFT JOIN departments d ON d.id = i.department_id \
              LEFT JOIN stock_current sc ON sc.upc = i.upc AND sc.branch_id = ?1 \
+             LEFT JOIN item_cost ic ON ic.upc = i.upc AND ic.branch_id = ?1 \
              WHERE i.is_active = 1 AND i.non_stock = 0 \
                AND COALESCE(d.name,'') NOT IN ('Non Sales','EPay') \
              ORDER BY d.name, i.description",
@@ -644,11 +664,12 @@ pub async fn stock_valuation(pool: &SqlitePool, branch: Option<i64>) -> anyhow::
     } else {
         sqlx::query_as(
             "SELECT i.upc, COALESCE(i.description,''), COALESCE(d.name,''), \
-                    CAST(COALESCE(NULLIF(i.cost,0), i.cost_ave, i.purchase_cost, 0) AS REAL), \
+                    CAST(COALESCE(ic.unit_cost, NULLIF(i.cost,0), i.cost_ave, i.purchase_cost, 0) AS REAL), \
                     CAST(COALESCE(i.price1,0) AS REAL), \
                     CAST(COALESCE((SELECT SUM(sc.qty) FROM stock_current sc WHERE sc.upc = i.upc),0) AS REAL) \
              FROM items i \
              LEFT JOIN departments d ON d.id = i.department_id \
+             LEFT JOIN item_cost ic ON ic.upc = i.upc AND ic.branch_id = 0 \
              WHERE i.is_active = 1 AND i.non_stock = 0 \
                AND COALESCE(d.name,'') NOT IN ('Non Sales','EPay') \
              ORDER BY d.name, i.description",

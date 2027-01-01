@@ -267,6 +267,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 
 /* ── status text helpers ── */
 .muted { color: var(--text-dim); }
+
+/* Cost provenance — shown wherever a cost figure is derived from our own
+   receipted layers (item_cost) rather than the POS item master. */
+.cost-basis { color: var(--text-dim); font-size: 12px; line-height: 1.5; padding: 0 0 var(--sp-2); }
 .ok { color: var(--green); }
 .bad { color: var(--red); }
 .warn { color: var(--amber); }

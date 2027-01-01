@@ -167,14 +167,25 @@ pub async fn order_sheet(
     let ignore_max = global_flag(pool, "ignore_max_qty").await?;
 
     // Items for this supplier (active; optional InActive filter)
+    // Unit cost is OUR receipt-derived cost (item_cost) rather than the POS
+    // master, so an order sheet stops forecasting margin off a cost that is wrong
+    // for ~12% of items. Preference: this branch's own figure, then the group
+    // figure, then the master — an item with no stock here has no branch row.
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT i.upc, i.description, COALESCE(d.name, ''), \
                 CAST(COALESCE(i.pack_units, 1) AS REAL), \
                 CAST(COALESCE(i.min_qty, 0) AS REAL), CAST(COALESCE(i.max_qty, 0) AS REAL), \
-                COALESCE(i.no_order, 0), CAST(COALESCE(i.cost, 0) AS REAL) \
+                COALESCE(i.no_order, 0), \
+                CAST(COALESCE(ic.unit_cost, icg.unit_cost, i.cost, 0) AS REAL) \
          FROM items i LEFT JOIN departments d ON d.id = i.department_id \
-         WHERE i.supplier_id = ",
+         LEFT JOIN item_cost ic ON ic.upc = i.upc AND ic.branch_id = ",
     );
+    match branch {
+        Some(b) => { qb.push_bind(b); }
+        None => { qb.push("0"); }
+    }
+    qb.push(" LEFT JOIN item_cost icg ON icg.upc = i.upc AND icg.branch_id = 0 \
+              WHERE i.supplier_id = ");
     qb.push_bind(sup_id);
     if active_only {
         qb.push(" AND i.is_active = 1");

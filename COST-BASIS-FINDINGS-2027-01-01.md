@@ -113,6 +113,18 @@ oldest layers instead would be the LIFO remainder, which is the $650,502.06 row 
 
 ---
 
+## 3b. A stock-value defect in the Overview, found while switching the cost surfaces
+
+The Overview's group stock value was `SELECT upc, qty FROM stock_current GROUP BY upc, qty`.
+The grouping is by (UPC, quantity), so any two branches holding the *same* quantity of the
+same UPC collapsed into one row and the second branch's value disappeared. On the live data
+**4,198 of 17,235 (upc, qty) pairs sit at more than one branch**, hiding **$417,560.47 — 12%
+of stock value** — from the landing page, while the Stock report (which sums every row) showed
+it. The two figures disagreed by exactly that amount ($3,065,555.80 vs $3,483,116.27).
+
+Fixed by summing quantity per UPC, with a regression test that seeds two branches at the same
+quantity. Unrelated to the cost basis: this was wrong before any of this work.
+
 ## 4. Fixed in our code the same day (all inside WebRMS-Next)
 
 Everything here was avoidable distortion in our own cost derivation, not a POS problem.

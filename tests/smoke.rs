@@ -651,6 +651,144 @@ async fn item_cost_is_materialised_per_branch_and_group() {
     assert_eq!(v["branch"], 0, "a non-branch-locked install reads the group row");
 }
 
+/// Shared fixture for the Phase 2 cost-surface tests.
+///
+/// One item with two costs that cannot be confused:
+///   master 40.00   — what the POS says, and what every surface used before
+///   receipts 25.00 — older 10 @ 20.00, newer 10 @ 30.00, then 4 returned, so
+///                    the 12 on hand cost 6 @ 30.00 + 6 @ 20.00 = 300.00
+/// `seed_ordering_data` puts 12 on hand at branch 2 and 30 days of sales booked
+/// at the TILL's cost (40.00/unit), which must keep being used for cost of sales
+/// (decision D5). Note the 12, not 10 — the arithmetic below depends on it.
+async fn seed_cost_surface_data(pool: &sqlx::SqlitePool) {
+    seed_ordering_data(pool).await;
+    sqlx::query(
+        "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) VALUES \
+         (901, 2, 901, 1, 'G', 200.00, '2026-11-01 10:00:00'), \
+         (900, 2, 900, 1, 'G', 500.00, '2026-12-01 10:00:00'), \
+         (902, 2, 902, 1, 'Z', 120.00, '2026-12-15 10:00:00')",
+    ).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) VALUES \
+         (901, '5010677014205', 10.0, 20.0, 200.0), \
+         (900, '5010677014205', 10.0, 30.0, 300.0), \
+         (902, '5010677014205',  4.0, 30.0, 120.0)",
+    ).execute(pool).await.unwrap();
+    webrms_next::cost::recompute_item_cost(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn stock_valuation_uses_our_receipt_cost() {
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move { seed_cost_surface_data(&pool).await })).await;
+    let (status, body) = get(&app, "/api/reports/stock?branch=2").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let depts = v.as_array().unwrap();
+    let prod = depts
+        .iter()
+        .flat_map(|d| d["products"].as_array().unwrap().iter())
+        .find(|p| p["upc"] == "5010677014205")
+        .expect("item should appear in the stock valuation");
+    let cv = prod["cost_value"].as_f64().unwrap();
+    assert!(
+        (cv - 300.0).abs() < 0.01,
+        "12 on hand costed 6 @ 30.00 + 6 @ 20.00 = 300.00, got {cv} (the master basis would give 480.00)"
+    );
+    // The dept total mixes one receipted item and one with no layers (Bacardi,
+    // master 36.00, 4 on hand): 300.00 + 144.00.
+    let dept = depts.iter().find(|d| d["dept_name"] == "Spirits").expect("Spirits dept");
+    let total = dept["cost_value"].as_f64().unwrap();
+    assert!((total - 444.0).abs() < 0.01, "dept cost_value: got {total}");
+}
+
+#[tokio::test]
+async fn overview_stock_value_uses_our_receipt_cost() {
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move { seed_cost_surface_data(&pool).await })).await;
+    let (status, body) = get(&app, "/api/reports/overview?branch=2").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cv = v["stock"]["cost_value"].as_f64().unwrap();
+    assert!(
+        (cv - 444.0).abs() < 0.01,
+        "300.00 (receipted) + 144.00 (Bacardi at master 36.00) = 444.00, got {cv} \
+         (the master basis would give 624.00)"
+    );
+}
+
+#[tokio::test]
+async fn order_sheet_unit_cost_uses_our_receipt_cost() {
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move { seed_cost_surface_data(&pool).await })).await;
+    let (status, body) = get(&app, "/api/ordering/sheet?supplier=010").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let line = v["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["upc"] == "5010677014205")
+        .expect("line for the seeded item");
+    let uc = line["unit_cost"].as_f64().unwrap();
+    assert!(
+        (uc - 25.0).abs() < 0.01,
+        "the order sheet must use our 25.00, got {uc} (the master is 40.00)"
+    );
+}
+
+#[tokio::test]
+async fn sales_reports_keep_the_till_recorded_cost() {
+    // Decision D5, and the boundary of Phase 2: cost of *sales* stays as the till
+    // recorded it. Our 26.00 must NOT leak in here — re-costing history would move
+    // reported GP every time a delivery lands.
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move { seed_cost_surface_data(&pool).await })).await;
+    let today = chrono::Local::now().date_naive();
+    let from = (today - chrono::Duration::days(40)).format("%Y-%m-%d").to_string();
+    let to = today.format("%Y-%m-%d").to_string();
+    let (status, body) = get(&app, &format!("/api/reports/depts?from={from}&to={to}&branch=2")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let total: f64 = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["cost"].as_f64().unwrap_or(0.0))
+        .sum();
+    assert!(
+        (total - 4800.0).abs() < 0.01,
+        "30 days x 4 units at the till's 40.00 = 4800.00, got {total} \
+         (our receipt cost would give 3000.00)"
+    );
+}
+
+#[tokio::test]
+async fn overview_stock_value_counts_every_branch() {
+    // Regression for a pre-existing defect found while switching this surface to
+    // our cost: the group stock value grouped by (upc, qty), so two branches
+    // holding the SAME quantity of a UPC collapsed into one row and the second
+    // branch's value disappeared. On the real data that hid $417,560 (12%) of
+    // stock value, and made this dashboard disagree with the Stock report.
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move {
+        seed_cost_surface_data(&pool).await;
+        // same UPC, same quantity, different branch — the exact collision case
+        sqlx::query("INSERT INTO branches (id, name, is_ho) VALUES (3, 'Pyes Pa', 0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO stock_current (branch_id, upc, qty, as_of) \
+             VALUES (3, '5010677014205', 12.0, '2026-09-02')",
+        ).execute(&pool).await.unwrap();
+    })).await;
+
+    let (status, body) = get(&app, "/api/reports/overview").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cv = v["stock"]["cost_value"].as_f64().unwrap();
+    assert!(
+        (cv - 744.0).abs() < 0.01,
+        "two branches at 12 @ 25.00 plus Bacardi 144.00 = 744.00, got {cv} \
+         (the collapsed grouping gave 444.00, dropping a whole branch)"
+    );
+    assert_eq!(v["stock"]["items"], 2, "two distinct items, not (item, qty) pairs");
+}
+
 // ── P2-5: reports — daily/depts/overview/movers/dept-weekly over sales_daily ──
 
 async fn seed_report_data(pool: &sqlx::SqlitePool) {

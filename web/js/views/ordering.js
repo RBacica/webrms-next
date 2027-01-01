@@ -1,8 +1,13 @@
 /* Ordering — supplier sheet (forecast) → post order → ETL PO + confirmation CSV. */
 "use strict";
+
+import { costBasisLine } from "../cost-basis.js";
+
 export async function render(el, { API, SERVER }) {
   const suppliers = (await API.get("/api/ordering/suppliers")).suppliers;
   const branches = (await API.get("/api/payables/branches")).filter((b) => !SERVER.branch || b.id === SERVER.branch);
+  // Unit costs on the sheet come from our receipted layers, not the POS master.
+  const basisLine = await costBasisLine(API);
 
   el.innerHTML = `
   <div class="panel">
@@ -145,7 +150,7 @@ export async function render(el, { API, SERVER }) {
         <td class="num" data-total="${l.upc}">${fmt$(l.result.suggested * l.unit_cost)}</td>
       </tr>`).join("");
     $("od-post-group").style.display = "inline-flex";
-    $("od-results").innerHTML = `<div class="table-wrap"><table>
+    $("od-results").innerHTML = `${basisLine}<div class="table-wrap"><table>
       <colgroup><col class="c-desc"><col class="c-num"><col class="c-num"><col class="c-num"><col class="c-num"><col class="c-num"><col class="c-num"><col class="c-num"><col class="c-num"><col class="c-num"></colgroup>
       <thead><tr><th>Description</th><th class="num">Fwd/Day</th><th class="num">Sold 90d</th><th class="num">SOH</th><th class="num">OnOrder</th><th class="num">Sellout</th><th class="num">Suggested</th><th class="num">UnitCost</th><th class="num">Qty</th><th class="num">$</th></tr></thead>
       <tbody>${body}</tbody></table></div>`;

@@ -1,0 +1,54 @@
+// Where the cost figures on screen come from.
+//
+// WebRMS-Next derives cost from the receipts it holds (`item_cost`), not the POS
+// item master: the master disagrees with the item's own supplier invoices for
+// ~12% of stocked items, and correcting the POS is not ours to do — that is the
+// premise of this project. A figure whose basis is invisible is how the original
+// confusion started, so every cost surface shows this line.
+//
+// The figures come from /api/cost/coverage, which reads the same materialised
+// table the reports do — so the label cannot drift from the number it describes.
+const CACHE_MS = 60_000;
+let cache = { at: 0, value: null };
+
+/** Coverage summary, or null if it cannot be read (the label is then omitted). */
+export async function costBasis(API) {
+  const now = Date.now();
+  if (cache.value && now - cache.at < CACHE_MS) return cache.value;
+  try {
+    const c = await API.get("/api/cost/coverage");
+    const by = Object.fromEntries((c.by_source || []).map((s) => [s.source, s]));
+    const pct = (k) => (by[k] ? by[k].value_pct : 0);
+    const items = (k) => (by[k] ? by[k].items : 0);
+    const value = {
+      branch: c.branch,
+      receipted_pct: pct("fifo") + pct("blend"),
+      master_pct: pct("master"),
+      master_items: items("master"),
+      unreceipted_items: items("blend") + items("master"),
+      total_value: c.total_value || 0,
+    };
+    cache = { at: now, value };
+    return value;
+  } catch {
+    cache = { at: 0, value: null }; // next surface retries
+    return null;
+  }
+}
+
+const fmt$ = (n) => "$" + (n || 0).toLocaleString("en-NZ", { maximumFractionDigits: 0 });
+
+/**
+ * A one-line HTML summary of the cost basis. Returns "" when the basis cannot be
+ * read, so callers can interpolate it unconditionally.
+ */
+export async function costBasisLine(API) {
+  const b = await costBasis(API);
+  if (!b) return "";
+  return (
+    `<div class="cost-basis">Cost basis: receipted layers ` +
+    `<b>${b.receipted_pct.toFixed(1)}%</b> of ${fmt$(b.total_value)} stock value` +
+    ` · POS master fallback ${b.master_pct.toFixed(1)}%` +
+    ` (${b.unreceipted_items} items with no usable receipt layer)</div>`
+  );
+}
