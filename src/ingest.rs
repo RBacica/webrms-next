@@ -162,6 +162,29 @@ async fn apply_sale(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     s: &crate::connector::LiveSaleLine,
 ) -> anyhow::Result<()> {
+    // A sale line can reference a code the item master has no row for: AKPOS
+    // sells pseudo-items like MAN_DISCOUNT (a manual discount — negative
+    // revenue) alongside its barcodes. `sales_daily.upc` REFERENCES items(upc),
+    // so without this the insert fails and the whole batch is lost — real
+    // revenue dropped by a constraint. Stand up a flagged placeholder instead:
+    // non-stock and inactive, so it stays out of stock valuation and the item
+    // list, while the sale lands in every revenue figure.
+    let created = sqlx::query(
+        "INSERT INTO items (upc, source, description, non_stock, is_active) \
+         SELECT ?1, 'sales-only', '[sales-only] ' || ?1, 1, 0 \
+         WHERE NOT EXISTS (SELECT 1 FROM items WHERE upc = ?1)",
+    )
+    .bind(&s.upc)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if created > 0 {
+        tracing::warn!(
+            "sales: '{}' is not in the item master — created a sales-only placeholder (non-stock, inactive)",
+            s.upc
+        );
+    }
+
     let promo = if s.line_type == "S" { s.units } else { 0.0 };
     let normal = if s.line_type == "N" { s.units } else { 0.0 };
     sqlx::query(

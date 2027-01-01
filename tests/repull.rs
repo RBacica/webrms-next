@@ -188,6 +188,38 @@ async fn repull_replaces_the_window_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn a_sale_for_an_unknown_code_still_lands() {
+    // AKPOS sells pseudo-items with no Items row (MAN_DISCOUNT is a real one:
+    // one line, -154.98, branch 14, Nov 2026). `sales_daily.upc` references
+    // items(upc), so this used to abort the whole batch and silently drop
+    // revenue. The line must land, and the placeholder must not pollute stock.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pool = webrms_next::db::init_pool(tmp.path()).await.expect("pool");
+    seed_prereqs(&pool).await;
+
+    let stub = Stub {
+        lines: vec![line("MAN_DISCOUNT", "2026-11-14", 1.0, -154.98, 0.0, "N")],
+    };
+    let n = webrms_next::ingest::repull_sales_window(&pool, &stub, "2026-11-01", "2026-11-30")
+        .await
+        .expect("a sale line must not be lost to a missing item row");
+    assert_eq!(n, 1);
+
+    let rev: f64 = sqlx::query_scalar("SELECT COALESCE(SUM(revenue),0) FROM sales_daily")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!((rev + 154.98).abs() < 1e-6, "the -154.98 discount must land, got {rev}");
+
+    let (non_stock, is_active): (i64, i64) =
+        sqlx::query_as("SELECT non_stock, is_active FROM items WHERE upc = 'MAN_DISCOUNT'")
+            .fetch_one(&pool)
+            .await
+            .expect("placeholder item");
+    assert_eq!((non_stock, is_active), (1, 0), "placeholder must be non-stock and inactive");
+}
+
+#[tokio::test]
 async fn repull_pages_through_the_window() {
     // limit is the real batch size, so this checks the loop rather than paging:
     // a window larger than one batch must still land every line exactly once.
