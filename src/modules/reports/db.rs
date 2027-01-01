@@ -272,7 +272,7 @@ pub async fn dept_sales(
     dept: Option<i64>,
 ) -> anyhow::Result<Vec<DeptSales>> {
     let mut qb = sqlx::QueryBuilder::new(
-        "SELECT COALESCE(i.department_id, 0), COALESCE(d.name, 'Unknown'), COALESCE(d.target_margin, 0), \
+        "SELECT COALESCE(i.department_id, 0), COALESCE(d.name, 'Unknown'), CAST(COALESCE(d.target_margin, 0) AS REAL), \
                 sd_upc.upc, COALESCE(i.description, sd_upc.upc), COALESCE(d.name, ''), \
                 SUM(sd_upc.units), CAST(SUM(sd_upc.revenue) AS REAL), CAST(SUM(sd_upc.cost_amount) AS REAL), \
                 CAST(SUM(sd_upc.line_margin) AS REAL) \

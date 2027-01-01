@@ -526,6 +526,56 @@ async fn seed_report_data(pool: &sqlx::SqlitePool) {
 }
 
 #[tokio::test]
+async fn depts_tolerates_sale_line_without_department() {
+    // Live condition reproduced 2027-01-01: an item that exists but has NO department
+    // assignment (items.department_id IS NULL) makes the departments LEFT JOIN miss, so
+    // COALESCE(d.target_margin, 0) yields the *integer* literal 0 while the Rust tuple
+    // binds f64. sqlx decodes strictly, so on real data (Rita's Margarita 4pk, UPC
+    // 9421908704073, department_id NULL) the whole Dept & Product report returned 500.
+    // The fixture can never hit this: every seeded item has a department, so the
+    // COALESCE always returns the REAL column.
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move {
+        seed_report_data(&pool).await;
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        sqlx::query(
+            "INSERT INTO items (id, upc, sku, description, department_id, cost, price1, is_active) \
+             VALUES (4, '9421908704073', 'S3', 'Ritas Margarita 4pk', NULL, 10.0, 15.99, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, promo_units, \
+                    normal_units, cost_amount, line_margin) \
+             VALUES (2, '9421908704073', ?1, 3.0, 47.97, 0, 3.0, 30.0, 17.97)",
+        )
+        .bind(&today)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }))
+    .await;
+
+    let today = chrono::Local::now().date_naive();
+    let from = (today - chrono::Duration::days(15)).format("%Y-%m-%d").to_string();
+    let to = (today + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+
+    let (status, body) = get(&app, &format!("/api/reports/depts?from={from}&to={to}&branch=2")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let unknown = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dept_id"].as_i64() == Some(0))
+        .expect("the department-less line must surface under dept 0");
+    assert!(
+        unknown["products"].as_array().unwrap().iter().any(|p| p["upc"] == "9421908704073"),
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
 async fn reports_overview_and_depts() {
     let (app, _tmp) = seed_app_with(|pool| Box::pin(async move { seed_report_data(&pool).await })).await;
     let today = chrono::Local::now().date_naive();
