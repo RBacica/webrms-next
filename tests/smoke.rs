@@ -1421,3 +1421,72 @@ async fn branch_ranking_totals_order_and_prior_window() {
     let v3: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v3["branches"].as_array().unwrap().len(), 1, "{body}");
 }
+
+// ── Window convention: the caller's `to` date is INCLUDED ───────────────────
+
+#[tokio::test]
+async fn report_windows_include_the_to_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = webrms_next::db::init_pool(tmp.path()).await.unwrap();
+    sqlx::query("INSERT INTO branches (id, name, is_ho) VALUES (2,'BoS',0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO departments (id, name, target_margin) VALUES (60,'Spirits',25.0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO suppliers (id, ext_key, code, name) VALUES (1,'010','010','Tasman')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO items (id, upc, sku, description, department_id, supplier_id, cost, price1, is_active) \
+                 VALUES (1,'5010677014205','S1','Jameson 1L',60,1,40.0,59.99,1)")
+        .execute(&pool).await.unwrap();
+    // two sale days; the SECOND is the `to` boundary
+    sqlx::query("INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, cost_amount) VALUES \
+                 (2,'5010677014205','2027-02-10',5.0,100.0,60.0),\
+                 (2,'5010677014205','2027-02-11',10.0,200.0,120.0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO sales_hourly (branch_id, sale_date, hour, dow, station, txns, net) \
+                 VALUES (2,'2027-02-11',11,4,1,7,200.0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO sales_payment (branch_id, sale_date, media, txns, value, fees, change_amt) \
+                 VALUES (2,'2027-02-11','EFTPOS',7,50.0,0.3,0.0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO receipts (branch_id, trans_no, station, trans_type, supplier_id, total_cost, logged) \
+                 VALUES (2,200,1,'G',1,75.0,'2027-02-11 10:00:00')")
+        .execute(&pool).await.unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.role.mode = "hos".into();
+    let state = AppState::new(pool, cfg, tmp.path().to_path_buf());
+    let app = webrms_next::build_app(state);
+
+    // daily: both days, and the total covers the `to` date
+    let (st, body) = get(&app, "/api/reports/daily?from=2027-02-10&to=2027-02-11&branch=2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["daily"].as_array().unwrap().len(), 2, "both days listed: {body}");
+    assert!((v["totals"]["gross_total"].as_f64().unwrap() - 300.0).abs() < 0.01,
+        "total includes the to_date: {body}");
+
+    // depts: same window, same total
+    let (st, body) = get(&app, "/api/reports/depts?from=2027-02-10&to=2027-02-11&branch=2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let net = v[0]["products"][0]["net"].as_f64().unwrap();
+    assert!((net - 300.0).abs() < 0.01, "dept product net includes to_date: {body}");
+
+    // overview movers
+    let (st, body) = get(&app, "/api/reports/overview/movers?from=2027-02-10&to=2027-02-11&branch=2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let mnet = v[0]["net"].as_f64().unwrap();
+    assert!((mnet - 300.0).abs() < 0.01, "movers net includes to_date: {body}");
+
+    // already-inclusive tabs must stay inclusive (regression guard)
+    let (st, body) = get(&app, "/api/reports/payments?from=2027-02-11&to=2027-02-11&branch=2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("\"value\":50.0"), "payment on the to_date: {body}");
+    let (st, body) = get(&app, "/api/reports/hourly?from=2027-02-11&to=2027-02-11&branch=2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("\"hour\":11"), "hourly on the to_date: {body}");
+    let (st, body) = get(&app, "/api/reports/receipts?from=2027-02-11&to=2027-02-11&branch=2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("\"goods_in\":75.0"), "receipt on the to_date: {body}");
+}

@@ -1,4 +1,12 @@
 // Reports DB layer — local SQLite port of WebRMS reports.
+//
+// WINDOW CONVENTION: every query that takes the caller's `from`/`to` treats `to`
+// as INCLUSIVE (`>= from AND <= to`) — a report for "1–31 Aug" must contain the
+// 31st. The internal helpers called with computed bounds (`sum_window`,
+// `scanback_window`, `dept_weekly`) stay half-open (`< to`) on purpose: they are
+// handed explicit arithmetic (e.g. `to = tomorrow`), so changing them
+// double-counts. Fix the caller's convention here, not there.
+//
 // All sales windows read from sales_daily (connector-aggregated); stock from
 // stock_current; GP optionally uplifted by scanback/rebate receipts
 // (rebate_ledger × rebate_contracts) per the design (C2).
@@ -221,7 +229,7 @@ pub async fn daily_summary(
                 CAST(SUM(revenue) AS REAL), CAST(SUM(cost_amount) AS REAL), CAST(SUM(units) AS REAL) \
          FROM sales_daily WHERE sale_date >= ",
     );
-    qb.push_bind(from).push(" AND sale_date < ").push_bind(to);
+    qb.push_bind(from).push(" AND sale_date <= ").push_bind(to); // inclusive 'to'
     if let Some(b) = branch {
         qb.push(" AND branch_id = ").push_bind(b);
     }
@@ -273,7 +281,7 @@ pub async fn dept_sales(
          LEFT JOIN departments d ON d.id = i.department_id \
          WHERE sd_upc.sale_date >= ",
     );
-    qb.push_bind(from).push(" AND sd_upc.sale_date < ").push_bind(to);
+    qb.push_bind(from).push(" AND sd_upc.sale_date <= ").push_bind(to); // inclusive 'to'
     if let Some(b) = branch {
         qb.push(" AND sd_upc.branch_id = ").push_bind(b);
     }
@@ -450,7 +458,7 @@ pub async fn top_movers(
          LEFT JOIN departments d ON d.id = i.department_id \
          WHERE sd.sale_date >= ",
     );
-    qb.push_bind(from).push(" AND sd.sale_date < ").push_bind(to);
+    qb.push_bind(from).push(" AND sd.sale_date <= ").push_bind(to); // inclusive 'to'
     if let Some(b) = branch {
         qb.push(" AND sd.branch_id = ").push_bind(b);
     }
@@ -478,7 +486,7 @@ pub async fn dept_movers(
          LEFT JOIN departments d ON d.id = i.department_id \
          WHERE sd.sale_date >= ",
     );
-    qb.push_bind(from).push(" AND sd.sale_date < ").push_bind(to);
+    qb.push_bind(from).push(" AND sd.sale_date <= ").push_bind(to); // inclusive 'to'
     if let Some(b) = branch {
         qb.push(" AND sd.branch_id = ").push_bind(b);
     }
@@ -1046,7 +1054,7 @@ pub async fn promo_summary(pool: &SqlitePool, from: &str, to: &str) -> anyhow::R
             "SELECT CAST(COALESCE(SUM(sd.revenue),0) AS REAL), CAST(COALESCE(SUM(sd.units),0) AS REAL) \
              FROM sales_daily sd WHERE sd.sale_date >= ",
         );
-        qb.push_bind(from).push(" AND sd.sale_date < ").push_bind(to)
+        qb.push_bind(from).push(" AND sd.sale_date <= ").push_bind(to) // inclusive 'to'
           .push(" AND sd.upc IN (");
         let mut sep = qb.separated(", ");
         for u in &c.upcs { sep.push_bind(u); }
