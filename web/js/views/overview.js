@@ -1,52 +1,109 @@
 /* Overview — full landing matching original WebRMS: summary comparisons,
    basket composition by dept, top movers (expandable), dept weekly, weekday
    curve, peak hours + payment mix, basket-size bands, promo uplifts,
-   top movers by dept. All helpers self-contained (ES module). */
+   top movers by dept. All helpers self-contained (ES module).
+
+   2027-01-01 — branch focus restored (default All branches, per-branch focus
+   for a group install) and zero-base comparisons no longer read as "$0":
+   Christmas Day is a restricted trading day, so "vs LastWeek" against a shut
+   day is annotated as closed instead of shown as a zero. Date windows are
+   built from the LOCAL calendar date; toISOString() is UTC and named the
+   previous day during NZ mornings. */
 "use strict";
 
 export async function render(el, { API, SERVER }) {
-  const branchQ = () => (SERVER.branch ? `?branch=${SERVER.branch}` : "");
-  const now = new Date();
-  const to = iso(now);
-  const from = iso(new Date(now.getTime() - 6 * 864e5));
-  const monthFrom = iso(new Date(now.getTime() - 29 * 864e5));
+  // Branch focus. A group install (HoS / remote-hos) gets a picker over every
+  // branch; a branch install only holds its own data, so it shows a plain label.
+  let branches = [];
+  try {
+    branches = (await API.get("/api/branches")).branches || [];
+  } catch (e) {
+    /* picker is optional — never block the page on it */
+  }
+  let branch = SERVER.branch ? String(SERVER.branch) : "ALL";
+  const branchQ = () => (branch && branch !== "ALL" ? `?branch=${branch}` : "");
+  const branchAmp = () => (branch && branch !== "ALL" ? `&branch=${branch}` : "");
 
-  const ov = await API.get("/api/reports/overview" + branchQ());
-  el.innerHTML = overviewHtml(ov);
+  await draw();
 
-  // async slices fill after first paint
-  const p = branchQ();
-  API.get(`/api/reports/overview/movers?from=${from}&to=${to}${p}&limit=8`)
-    .then((m) => { fill(el, "ov-movers-body", moversHtml(m)); bindCaret(el); })
-    .catch((e) => fill(el, "ov-movers-body", `<tr><td colspan="5" class="muted">${esc(e.message)}</td></tr>`));
-  API.get(`/api/reports/overview/dept-weekly${p}`)
-    .then((dw) => fill(el, "ov-dept-weekly-body", deptWeeklyHtml(dw)))
-    .catch((e) => fill(el, "ov-dept-weekly-body", `<tr><td colspan="6" class="muted">${esc(e.message)}</td></tr>`));
-  API.get(`/api/reports/overview/dept-movers?from=${from}&to=${to}${p}`)
-    .then((dm) => { fill(el, "ov-dept-movers-body", deptMoversHtml(dm)); bindDeptCaret(el); })
-    .catch((e) => fill(el, "ov-dept-movers-body", `<tr><td colspan="4" class="muted">${esc(e.message)}</td></tr>`));
-  API.get(`/api/reports/promo-summary?from=${monthFrom}&to=${to}`)
-    .then((ps) => fill(el, "ov-promos", promosHtml(ps)))
-    .catch((e) => fill(el, "ov-promos", `<span class="muted">Promo insights unavailable: ${esc(e.message)}</span>`));
+  async function draw() {
+    const now = new Date();
+    const to = iso(now);
+    const from = iso(new Date(now.getTime() - 6 * 864e5));
+    const monthFrom = iso(new Date(now.getTime() - 29 * 864e5));
+    const lwsd = iso(new Date(now.getTime() - 7 * 864e5)); // last week, same weekday
+    const lwsdLabel = dayLabel(lwsd);
+
+    const ov = await API.get("/api/reports/overview" + branchQ());
+    el.innerHTML = overviewHtml(ov, { branches, branch, lwsdLabel, SERVER });
+
+    const picker = el.querySelector("#ov-branch");
+    if (picker) {
+      picker.onchange = async () => {
+        branch = picker.value;
+        await draw();
+      };
+    }
+
+    // async slices fill after first paint
+    const p = branchQ();
+    API.get(`/api/reports/overview/movers?from=${from}&to=${to}${p}&limit=8`)
+      .then((m) => { fill(el, "ov-movers-body", moversHtml(m)); bindCaret(el); })
+      .catch((e) => fill(el, "ov-movers-body", `<tr><td colspan="5" class="muted">${esc(e.message)}</td></tr>`));
+    API.get(`/api/reports/overview/dept-weekly${p}`)
+      .then((dw) => fill(el, "ov-dept-weekly-body", deptWeeklyHtml(dw)))
+      .catch((e) => fill(el, "ov-dept-weekly-body", `<tr><td colspan="6" class="muted">${esc(e.message)}</td></tr>`));
+    API.get(`/api/reports/overview/dept-movers?from=${from}&to=${to}${p}`)
+      .then((dm) => { fill(el, "ov-dept-movers-body", deptMoversHtml(dm)); bindDeptCaret(el); })
+      .catch((e) => fill(el, "ov-dept-movers-body", `<tr><td colspan="4" class="muted">${esc(e.message)}</td></tr>`));
+    API.get(`/api/reports/promo-summary?from=${monthFrom}&to=${to}${branchAmp()}`)
+      .then((ps) => fill(el, "ov-promos", promosHtml(ps)))
+      .catch((e) => fill(el, "ov-promos", `<span class="muted">Promo insights unavailable: ${esc(e.message)}</span>`));
+  }
 }
 
-function overviewHtml(ov) {
+/* A comparison against a day with no sales is not a zero — the store was shut
+   (Christmas Day is a restricted trading day in NZ), so say "closed" rather
+   than printing "$0", and label the day so the reason is visible. */
+function cmp(v) {
+  if (!v) {
+    return `<b class="muted" title="No sales recorded that day — closed, or no data for it">closed</b>`;
+  }
+  return `<b title="$${Number(v).toFixed(2)}">${fmt$(v)}</b>`;
+}
+
+function branchPicker(branches, branch, server) {
+  if (server.branch) {
+    return `<span class="ov-branch-label muted">Branch ${esc(String(server.branch))}</span>`;
+  }
+  const opts = [`<option value="ALL"${branch === "ALL" ? " selected" : ""}>All branches</option>`]
+    .concat(
+      branches
+        .filter((b) => !b.is_ho)
+        .map((b) => `<option value="${b.id}"${String(b.id) === branch ? " selected" : ""}>${esc(b.name)}</option>`)
+    )
+    .join("");
+  return `<label for="ov-branch">Branch</label><select id="ov-branch">${opts}</select>`;
+}
+
+function overviewHtml(ov, ctx) {
   const s = ov.sales || {};
   const st = ov.stock || {};
   const b = ov.basket || {};
   const vt = ov.voids_today || {};
+  const lwsdLabel = (ctx && ctx.lwsdLabel) || "last week";
 
   // Line 1 — today
   const dailyLine = `<div class="ov-line">
     <span class="ov-seg ov-cur"><b>Today</b> <b title="$${s.today?.toFixed(2) ?? "—"}">${fmt$(s.today ?? 0)}</b></span>
-    <span class="ov-seg"><b class="muted">vs LastWeek (Today)</b> <b title="$${(s.last_week_same_day ?? 0).toFixed(2)}">${fmt$(s.last_week_same_day ?? 0)}</b>${pctSpan(s.today_vs_last_week_pct)}</span>
+    <span class="ov-seg"><b class="muted">vs LastWeek (${esc(lwsdLabel)})</b> ${cmp(s.last_week_same_day)}${pctSpan(s.today_vs_last_week_pct)}</span>
     <span class="ov-seg"><b class="muted">vs WeeklyAvg</b> <b class="muted">(4-wk)</b> <b title="$${(s.four_wk_avg ?? 0).toFixed(2)}">${fmt$(s.four_wk_avg ?? 0)}</b></span>
   </div>`;
 
   // Line 2 — this week
   const weeklyLine = `<div class="ov-line">
     <span class="ov-seg ov-cur"><b>CurrentWeek</b> <b title="$${(s.this_week ?? 0).toFixed(2)}">${fmt$(s.this_week ?? 0)}</b></span>
-    <span class="ov-seg"><b class="muted">vs LastWeek</b> <b title="$${(s.last_week ?? 0).toFixed(2)}">${fmt$(s.last_week ?? 0)}</b></span>
+    <span class="ov-seg"><b class="muted">vs LastWeek</b> ${cmp(s.last_week)}</span>
     <span class="ov-seg muted">as of ${ov.as_of}</span>
   </div>`;
 
@@ -84,6 +141,7 @@ function overviewHtml(ov) {
   const pays = (b.payments || []).map((p) => `<span class="ov-chip">${esc(p.media)} ${p.share_pct.toFixed(1)}%</span>`).join("") || `<span class="muted">—</span>`;
 
   return `<div class="ov">
+    <div class="toolbar">${branchPicker(ctx ? ctx.branches : [], ctx ? ctx.branch : "ALL", ctx ? ctx.SERVER : {})}</div>
     <div class="ov-summary">${dailyLine}${weeklyLine}${statsLine}</div>
     <div class="ov-grid">
       <div class="ov-block">
@@ -133,6 +191,14 @@ function overviewHtml(ov) {
 }
 
 const OV_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const OV_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/* "Fri 25 Dec" for a YYYY-MM-DD string — parsed as a local date, not UTC. */
+function dayLabel(isoDate) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  return `${OV_DAYS[(dt.getDay() + 6) % 7]} ${dt.getDate()} ${OV_MONTHS[dt.getMonth()]}`;
+}
 
 function pctSpan(p) {
   if (p === null || p === undefined) return "";
@@ -231,5 +297,10 @@ function fill(el, id, html) {
 }
 
 function fmt$(v) { return "$" + (v || 0).toLocaleString(undefined, { maximumFractionDigits: 0 }); }
-function iso(d) { return d.toISOString().slice(0, 10); }
+/* Local calendar date (YYYY-MM-DD). toISOString() is UTC and would name
+   yesterday during NZ mornings, which shifts every window in this view. */
+function iso(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 function esc(s) { const d = document.createElement("div"); d.textContent = s == null ? "" : s; return d.innerHTML; }
