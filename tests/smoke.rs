@@ -1113,7 +1113,7 @@ async fn reports_stock_receipts_stocktakes_over_local_db() {
     sqlx::query("INSERT INTO stock_current (branch_id, upc, qty, as_of) VALUES (2, '5010677014205', 10.0, '2026-09-05')")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, cost_amount) \
-                 VALUES (2, '5010677014205', '2026-08-20', 4.0, 200.0, 120.0)")
+                 VALUES (2, '5010677014205', strftime('%Y-%m-%d','now','-5 days'), 4.0, 200.0, 120.0)")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO receipts (branch_id, trans_no, station, trans_type, supplier_id, total_cost, logged) \
                  VALUES (2, 100, 1, 'G', 1, 400.0, '2026-08-15 10:00:00')")
@@ -1195,7 +1195,7 @@ async fn order_sheet_batched_semantics_branch_and_all() {
         .execute(&pool).await.unwrap();
     // sales: item 1 on branch 2 (3 units) + branch 3 (5 units) on the same day
     sqlx::query("INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, cost_amount, promo_units) VALUES \
-                 (2,'5010677014205','2026-08-20',3.0,150.0,90.0,0),(3,'5010677014205','2026-08-20',5.0,250.0,150.0,0)")
+                 (2,'5010677014205',strftime('%Y-%m-%d','now','-5 days'),3.0,150.0,90.0,0),(3,'5010677014205',strftime('%Y-%m-%d','now','-5 days'),5.0,250.0,150.0,0)")
         .execute(&pool).await.unwrap();
     // an open order on branch 2 for item 1 → on-order 12
     sqlx::query("INSERT INTO orders (id, origin_install, branch_id, supplier_id, placed_at, status, total_qty, total_cost) \
