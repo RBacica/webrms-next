@@ -19,30 +19,35 @@
   })();
 </script>
 <link rel="stylesheet" href="css/tokens.css?v=1">
-<link rel="stylesheet" href="css/app.css?v=2">
+<link rel="stylesheet" href="css/app.css?v=3">
 <link rel="icon" href="favicon.ico">
 </head>
 <body>
 <header id="topbar">
   <div class="brand">WebRMS-Next <span class="sub">local DB · connector</span></div>
-  <nav id="nav"></nav>
-  <div id="theme-toggle" class="theme-toggle" role="group" aria-label="Colour theme"></div>
-  <div id="mode-badge" class="badge">…</div>
+  <div class="topbar-right">
+    <div id="theme-toggle" class="theme-toggle" role="group" aria-label="Colour theme"></div>
+    <div id="mode-badge" class="badge">…</div>
+  </div>
 </header>
 
-<main id="view">
-  <div class="placeholder">
-    <h2>Loading…</h2>
-    <p>Contacting the server.</p>
-  </div>
-</main>
+<div id="shell">
+  <nav id="rail" aria-label="Sections"></nav>
+  <main id="view">
+    <div class="placeholder">
+      <h2>Loading…</h2>
+      <p>Contacting the server.</p>
+    </div>
+  </main>
+</div>
 
 <footer id="statusbar">
-  <span id="db-status">DB: …</span>
-  <span id="sync-status">sync: …</span>
-  <span id="branch-info">…</span>
+  <span id="db-status" class="chip">DB: …</span>
+  <span id="sync-status" class="chip">sync: …</span>
+  <span id="fallback-status" class="chip bad" hidden>snapshot mode</span>
+  <span id="branch-info" class="chip">…</span>
 </footer>
 
-<script src="js/app.js?v=13"></script>
+<script src="js/app.js?v=14"></script>
 </body>
 </html>

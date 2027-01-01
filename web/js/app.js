@@ -23,12 +23,19 @@ const VIEW_LABELS = {
   overview: "Overview", reports: "Reports", items: "Items", ordering: "Ordering", stocktake: "Stocktake",
   payables: "Payables", promotions: "Promotions", incoming: "Incoming PO",
 };
+// Grouped navigation (Q5). Every view stays one click away; the grouping is
+// what keeps eight sections readable in a rail.
+const NAV_GROUPS = [
+  { label: "Sales", views: ["overview", "reports"] },
+  { label: "Stock", views: ["items", "ordering", "stocktake", "incoming"] },
+  { label: "Admin", views: ["payables", "promotions"] },
+];
 
 let SERVER = { mode: "standalone", branch: null, author: false };
 let currentView = "overview";
 // Bump APP_VER on every web/ deploy — it versions the dynamic view imports so
 // a browser can never run a stale cached view module against new HTML.
-const APP_VER = 13;
+const APP_VER = 14;
 
 async function loadMeta() {
   try {
@@ -39,12 +46,12 @@ async function loadMeta() {
     const badge = document.getElementById("mode-badge");
     badge.textContent = m.mode.toUpperCase();
     badge.className = "badge " + (m.mode === "bos" ? "bos" : m.mode === "remote-hos" ? "remote" : m.mode === "hos" ? "hos" : "unknown");
-    document.getElementById("branch-info").textContent = m.branch_id ? `branch ${m.branch_id}` : "";
-    document.getElementById("db-status").textContent = "DB: " + (m.db_ok ? "ok" : "DOWN");
-    document.getElementById("db-status").className = m.db_ok ? "ok" : "bad";
+    document.getElementById("branch-info").textContent = m.branch_id ? `branch ${m.branch_id}` : "all branches";
+    document.getElementById("db-status").textContent = "DB " + (m.db_ok ? "ok" : "DOWN");
+    document.getElementById("db-status").className = m.db_ok ? "chip ok" : "chip bad";
   } catch (e) {
-    document.getElementById("db-status").textContent = "DB: unreachable";
-    document.getElementById("db-status").className = "bad";
+    document.getElementById("db-status").textContent = "DB unreachable";
+    document.getElementById("db-status").className = "chip bad";
   }
   refreshSyncStatus();
 }
@@ -71,26 +78,38 @@ async function refreshSyncStatus() {
       else if (lag < 60) txt += ` · repl ${lag}m`;
       else txt += ` · repl ${Math.round(lag / 60)}h`;
     }
-    // fallback engagement badge
-    if (h.fallback && h.fallback.engaged) {
-      txt += ` · SNAPSHOT MODE`;
-      el.className = "bad";
-    } else {
-      el.className = txt.includes("ERROR") ? "bad" : "ok";
-    }
+    el.className = "chip " + (txt.includes("ERROR") ? "bad" : txt.includes("off") ? "warn" : "ok");
     el.textContent = txt;
-  } catch { el.textContent = "sync: ?"; }
+    // fallback engagement gets its own chip rather than hiding in the text
+    const fb = document.getElementById("fallback-status");
+    if (fb) fb.hidden = !(h.fallback && h.fallback.engaged);
+  } catch {
+    el.textContent = "sync: ?";
+    el.className = "chip warn";
+  }
 }
 
 function nav() {
-  const nav = document.getElementById("nav");
-  nav.innerHTML = "";
-  for (const v of VIEWS) {
-    const b = document.createElement("button");
-    b.textContent = VIEW_LABELS[v];
-    b.className = v === currentView ? "active" : "";
-    b.onclick = () => { location.hash = v; };
-    nav.appendChild(b);
+  const rail = document.getElementById("rail");
+  if (!rail) return;
+  rail.innerHTML = "";
+  for (const g of NAV_GROUPS) {
+    const group = document.createElement("div");
+    group.className = "rail-group";
+    const h = document.createElement("h2");
+    h.textContent = g.label;
+    group.appendChild(h);
+    for (const v of g.views) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = VIEW_LABELS[v];
+      const on = v === currentView;
+      b.className = on ? "active" : "";
+      if (on) b.setAttribute("aria-current", "page");
+      b.onclick = () => { location.hash = v; };
+      group.appendChild(b);
+    }
+    rail.appendChild(group);
   }
 }
 
