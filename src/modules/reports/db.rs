@@ -1215,6 +1215,57 @@ async fn site_totals(
 
 /// Rank active branches by gross sales in `[from, to]` (inclusive), with brief
 /// stats and a delta against `[prev_from, prev_to]`.
+/// Cost-basis coverage for the materialised `item_cost`: how much of the on-hand
+/// value rests on receipted layers versus the POS master fallback, and the items
+/// where our cost disagrees with the master by the most money at stake.
+///
+/// `branch` selects the materialised row to read — 0 is the group figure.
+pub async fn cost_coverage(pool: &SqlitePool, branch: i64) -> anyhow::Result<serde_json::Value> {
+    let by_source: Vec<(String, i64, f64)> = sqlx::query_as(
+        "SELECT source, COUNT(*), COALESCE(SUM(unit_cost * soh), 0) FROM item_cost \
+         WHERE branch_id = ?1 GROUP BY source ORDER BY source",
+    )
+    .bind(branch)
+    .fetch_all(pool)
+    .await?;
+
+    let disagreements: Vec<(String, String, f64, f64, f64, f64)> = sqlx::query_as(
+        "SELECT ic.upc, COALESCE(i.description, ''), ic.soh, ic.unit_cost, \
+                COALESCE(i.cost, 0), (ic.unit_cost - COALESCE(i.cost, 0)) * ic.soh \
+         FROM item_cost ic JOIN items i ON i.upc = ic.upc \
+         WHERE ic.branch_id = ?1 AND COALESCE(i.cost, 0) > 0 \
+           AND ABS(ic.unit_cost - COALESCE(i.cost, 0)) > 0.01 \
+         ORDER BY ABS((ic.unit_cost - COALESCE(i.cost, 0)) * ic.soh) DESC LIMIT 20",
+    )
+    .bind(branch)
+    .fetch_all(pool)
+    .await?;
+
+    let total_value: f64 = by_source.iter().map(|(_, _, v)| *v).sum();
+    let total_items: i64 = by_source.iter().map(|(_, n, _)| *n).sum();
+
+    Ok(serde_json::json!({
+        "branch": branch,
+        "total_items": total_items,
+        "total_value": total_value,
+        "by_source": by_source.iter().map(|(source, items, value)| serde_json::json!({
+            "source": source,
+            "items": items,
+            "value": value,
+            "value_pct": if total_value > 0.0 { value / total_value * 100.0 } else { 0.0 },
+        })).collect::<Vec<_>>(),
+        "worst_master_disagreements": disagreements.iter().map(
+            |(upc, description, soh, our_cost, master_cost, delta_value)| serde_json::json!({
+                "upc": upc,
+                "description": description,
+                "soh": soh,
+                "our_cost": our_cost,
+                "master_cost": master_cost,
+                "delta_value": delta_value,
+            })).collect::<Vec<_>>(),
+    }))
+}
+
 pub async fn branch_ranking(
     pool: &SqlitePool,
     from: &str,

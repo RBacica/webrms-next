@@ -111,6 +111,14 @@ impl Poller {
         section!("basket", ingest::ingest_basket(&pool, c, src, false).await);
         section!("receipts", ingest::ingest_receipts(&pool, c, src).await);
 
+        // Materialise our own receipt-derived cost from the layers just pulled.
+        // Runs after receipts+stock so it sees this tick's deliveries, and before
+        // the report endpoints are next asked for a figure.
+        match crate::cost::recompute_item_cost(&pool).await {
+            Ok(n) => tracing::info!("poll: item_cost ✓ ({n} rows)"),
+            Err(e) => tracing::warn!("poll: item_cost failed: {e}"),
+        }
+
         // incoming-PO lifecycle: flip waiting_import→pending_receipt→receipted
         // from the freshly pulled receipts (G-7)
         let install = self.state.cfg.sync.install_name.clone();

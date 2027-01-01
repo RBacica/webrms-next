@@ -13,6 +13,8 @@
 //! past sales from today's layers would move reported GP every time a delivery
 //! lands.
 
+use std::collections::HashMap;
+
 use sqlx::SqlitePool;
 
 /// How many receipt layers to walk for one item. Deep enough for the items with
@@ -34,6 +36,20 @@ pub fn fifo_blend_avg_cost(layers: &[(f64, f64)], soh: f64, master_cost: f64) ->
     if soh <= 0.0 || layers.is_empty() {
         return (master_cost, "master");
     }
+    let (cost, _covered, fallback) = fifo_blend_detail(layers, soh, master_cost);
+    (cost, if fallback > 0.0 { "blend" } else { "fifo" })
+}
+
+/// The same walk, reporting `(unit_cost, qty_covered_from_receipts, qty_fallback)`.
+///
+/// Split out so the materialised cost can record *how much* of the on-hand
+/// quantity rests on receipts versus the master fallback — a distinction the
+/// single source label cannot express, and the one that decides whether a report
+/// figure is worth trusting.
+pub fn fifo_blend_detail(layers: &[(f64, f64)], soh: f64, master_cost: f64) -> (f64, f64, f64) {
+    if soh <= 0.0 {
+        return (master_cost, 0.0, 0.0);
+    }
     let mut remaining = soh;
     let mut cost = 0.0f64;
     let mut covered = 0.0f64;
@@ -52,10 +68,9 @@ pub fn fifo_blend_avg_cost(layers: &[(f64, f64)], soh: f64, master_cost: f64) ->
         }
     }
     if remaining <= 0.0 {
-        (cost / covered, "fifo")
+        (cost / covered, covered, 0.0)
     } else {
-        let total = cost + remaining * master_cost;
-        (total / soh, "blend")
+        ((cost + remaining * master_cost) / soh, covered, remaining)
     }
 }
 
@@ -155,6 +170,141 @@ pub async fn receipt_cost(
         weighted += cost * soh;
     }
     Ok((weighted / total_soh, if partial { "blend" } else { "fifo" }))
+}
+
+/// Recompute the materialised `item_cost` table for every item holding stock.
+///
+/// One pass of queries for the whole catalogue, rather than the per-item queries
+/// `receipt_cost` needs: the stock report alone covers 3,011 items and Dept &
+/// Product 7,302, for a figure that only changes when a delivery lands.
+///
+/// Writes one row per (upc, branch) plus a `branch_id = 0` group row weighted by
+/// each branch's quantity — the same arithmetic `receipt_cost` performs on demand,
+/// so the two cannot drift.
+pub async fn recompute_item_cost(pool: &SqlitePool) -> anyhow::Result<usize> {
+    // Layers, newest delivery first. Newest-first is the FIFO *remainder*: under
+    // FIFO the oldest units sell first, so what is left on hand is the newest.
+    let mut layers: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    let rows: Vec<(String, f64, f64)> = sqlx::query_as(
+        "SELECT rl.upc, rl.quantity, COALESCE(rl.unit_cost, 0) FROM receipt_lines rl \
+         JOIN receipts r ON r.id = rl.receipt_id \
+         WHERE r.trans_type IN ('G','I') AND rl.quantity > 0 \
+         ORDER BY rl.upc, r.logged DESC, r.id DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (upc, qty, cost) in rows {
+        let v = layers.entry(upc).or_default();
+        if v.len() < LAYER_LIMIT as usize {
+            v.push((qty, cost));
+        }
+    }
+
+    let returns: HashMap<String, f64> = sqlx::query_as::<_, (String, f64)>(
+        "SELECT rl.upc, SUM(rl.quantity) FROM receipt_lines rl \
+         JOIN receipts r ON r.id = rl.receipt_id \
+         WHERE r.trans_type = 'Z' AND rl.quantity > 0 GROUP BY rl.upc",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let stock: Vec<(String, i32, f64, f64)> = sqlx::query_as(
+        "SELECT sc.upc, sc.branch_id, sc.qty, COALESCE(i.cost, 0) FROM stock_current sc \
+         JOIN items i ON i.upc = sc.upc WHERE sc.qty > 0",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    // item -> (master cost, [(branch, on-hand qty)])
+    let mut per_item: HashMap<String, (f64, Vec<(i32, f64)>)> = HashMap::new();
+    for (upc, branch, qty, master) in stock {
+        per_item
+            .entry(upc)
+            .or_insert((master, Vec::new()))
+            .1
+            .push((branch, qty));
+    }
+
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM item_cost").execute(&mut *tx).await?;
+    let mut written = 0usize;
+
+    for (upc, (master, branches)) in per_item.iter() {
+        let base: Vec<(f64, f64)> = match layers.get(upc) {
+            Some(l) => net_layers(l, returns.get(upc).copied().unwrap_or(0.0)),
+            None => Vec::new(),
+        };
+        let mut group_cost = 0.0f64;
+        let mut group_soh = 0.0f64;
+        let mut group_covered = 0.0f64;
+        let mut group_fallback = 0.0f64;
+        let mut any_blend = false;
+
+        for (branch, soh) in branches.iter() {
+            let (cost, covered, fallback) = if base.is_empty() {
+                (*master, 0.0, *soh)
+            } else {
+                fifo_blend_detail(&base, *soh, *master)
+            };
+            let source = if base.is_empty() {
+                "master"
+            } else if fallback > 0.0 {
+                any_blend = true;
+                "blend"
+            } else {
+                "fifo"
+            };
+            sqlx::query(
+                "INSERT INTO item_cost (upc, branch_id, unit_cost, source, soh, qty_covered, qty_fallback, computed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .bind(upc)
+            .bind(branch)
+            .bind(cost)
+            .bind(source)
+            .bind(soh)
+            .bind(covered)
+            .bind(fallback)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            written += 1;
+            group_cost += cost * soh;
+            group_soh += soh;
+            group_covered += covered;
+            group_fallback += fallback;
+        }
+
+        if group_soh > 0.0 {
+            let source = if base.is_empty() {
+                "master"
+            } else if any_blend || group_fallback > 0.0 {
+                "blend"
+            } else {
+                "fifo"
+            };
+            sqlx::query(
+                "INSERT INTO item_cost (upc, branch_id, unit_cost, source, soh, qty_covered, qty_fallback, computed_at) \
+                 VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(upc)
+            .bind(group_cost / group_soh)
+            .bind(source)
+            .bind(group_soh)
+            .bind(group_covered)
+            .bind(group_fallback)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            written += 1;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(written)
 }
 
 #[cfg(test)]

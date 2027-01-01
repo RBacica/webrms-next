@@ -35,6 +35,7 @@ pub fn routes() -> axum::Router<SharedState> {
         .route("/api/reports/hourly", axum::routing::get(get_hourly))
         .route("/api/reports/branch-ranking", axum::routing::get(get_branch_ranking))
         .route("/api/reports/promo-summary", axum::routing::get(get_promo_summary))
+        .route("/api/cost/coverage", axum::routing::get(get_cost_coverage))
 }
 
 #[derive(Deserialize)]
@@ -233,6 +234,24 @@ async fn get_hourly(
 /// (`sale_date >= from AND sale_date <= to`) — a "Today" league table that
 /// excluded today would be useless. Do not "tidy" this to the sibling
 /// convention without changing the UI's window helper in the same commit.
+/// Coverage of our own cost basis — what share of on-hand value rests on
+/// receipted layers, and where our cost disagrees with the POS master by the most
+/// money. A cost figure whose basis is invisible is how the current confusion
+/// started, so every cost surface points at this.
+async fn get_cost_coverage(
+    State(state): State<SharedState>,
+) -> impl IntoResponse {
+    // 0 = the group row; a branch-locked install reads its own.
+    let branch = effective_branch(&state, None).map(|b| b as i64).unwrap_or(0);
+    match db::cost_coverage(&*state.pool_arc(), branch).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {e}") })),
+        ),
+    }
+}
+
 async fn get_branch_ranking(
     State(state): State<SharedState>,
     Query(query): Query<ReportQuery>,

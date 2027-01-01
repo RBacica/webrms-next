@@ -595,6 +595,62 @@ async fn promotion_item_cost_comes_from_our_receipt_layers() {
     assert!((cost - 26.0).abs() < 1e-6, "branch scope must match, got {cost}: {body}");
 }
 
+#[tokio::test]
+async fn item_cost_is_materialised_per_branch_and_group() {
+    // Phase 1 of the cost-engine plan: cost is derived once per poll into
+    // `item_cost` instead of per item per request, and it must agree with what
+    // `receipt_cost` computes on demand. Same fixture as the test above:
+    // older 10 @ 20 (1 Nov), newer 10 @ 30 (1 Dec), 4 returned -> 26.00.
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move {
+        seed_promo_data(&pool).await;
+        sqlx::query(
+            "INSERT INTO stock_current (branch_id, upc, qty, as_of, source) \
+             VALUES (2, '5010677014205', 10.0, '2027-01-01', 'seed')",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) VALUES \
+             (901, 2, 901, 1, 'G', 200.00, '2026-11-01 10:00:00'), \
+             (900, 2, 900, 1, 'G', 500.00, '2026-12-01 10:00:00'), \
+             (902, 2, 902, 1, 'Z', 120.00, '2026-12-15 10:00:00')",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) VALUES \
+             (901, '5010677014205', 10.0, 20.0, 200.0), \
+             (900, '5010677014205', 10.0, 30.0, 300.0), \
+             (902, '5010677014205',  4.0, 30.0, 120.0)",
+        ).execute(&pool).await.unwrap();
+
+        let written = webrms_next::cost::recompute_item_cost(&pool).await.unwrap();
+        assert_eq!(written, 2, "one branch row + one group row");
+
+        let (cost, source, covered, fallback): (f64, String, f64, f64) = sqlx::query_as(
+            "SELECT unit_cost, source, qty_covered, qty_fallback FROM item_cost \
+             WHERE upc = '5010677014205' AND branch_id = 2").fetch_one(&pool).await.unwrap();
+        assert!((cost - 26.0).abs() < 1e-6, "branch row: got {cost}, want 26.00");
+        assert_eq!(source, "fifo", "fully covered by receipts");
+        assert!((covered - 10.0).abs() < 1e-6, "all 10 units from layers, got {covered}");
+        assert!(fallback.abs() < 1e-6, "nothing on the master fallback, got {fallback}");
+
+        let (group, gsource): (f64, String) = sqlx::query_as(
+            "SELECT unit_cost, source FROM item_cost \
+             WHERE upc = '5010677014205' AND branch_id = 0").fetch_one(&pool).await.unwrap();
+        assert!((group - 26.0).abs() < 1e-6, "group row: got {group}, want 26.00");
+        assert_eq!(gsource, "fifo");
+    })).await;
+
+    // The coverage endpoint reads that table and must report the basis split.
+    let (status, body) = get(&app, "/api/cost/coverage").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["total_value"].as_f64().unwrap() > 0.0, "coverage must total the on-hand value: {body}");
+    let sources = v["by_source"].as_array().unwrap();
+    assert!(
+        sources.iter().any(|s| s["source"] == "fifo"),
+        "coverage must report the receipted share: {body}"
+    );
+    assert_eq!(v["branch"], 0, "a non-branch-locked install reads the group row");
+}
+
 // ── P2-5: reports — daily/depts/overview/movers/dept-weekly over sales_daily ──
 
 async fn seed_report_data(pool: &sqlx::SqlitePool) {
