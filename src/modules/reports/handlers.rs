@@ -32,6 +32,7 @@ pub fn routes() -> axum::Router<SharedState> {
         .route("/api/reports/stocktakes", axum::routing::get(get_stocktakes))
         .route("/api/reports/payments", axum::routing::get(get_payments))
         .route("/api/reports/hourly", axum::routing::get(get_hourly))
+        .route("/api/reports/branch-ranking", axum::routing::get(get_branch_ranking))
         .route("/api/reports/promo-summary", axum::routing::get(get_promo_summary))
 }
 
@@ -42,6 +43,11 @@ struct ReportQuery {
     branch: Option<i32>,
     dept: Option<i32>,
     limit: Option<i64>,
+    /// Store ranking only: explicit comparison window (UI sends
+    /// same-weekday-last-week for "Today"); defaults to the equal-length
+    /// window immediately before `from`.
+    compare_from: Option<String>,
+    compare_to: Option<String>,
 }
 
 fn bad(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
@@ -215,6 +221,46 @@ async fn get_hourly(
     match db::hourly_curve(&*state.pool_arc(), &from, &to, branch).await {
         Ok(rows) => (StatusCode::OK, Json(json!(rows))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Database error: {e}") }))),
+    }
+}
+
+// ── Store ranking ────────────────────────────────────────────────────────────
+
+/// GET /api/reports/branch-ranking?from&to[&compare_from&compare_to][&branch]
+///
+/// Unlike every other report endpoint, `from`/`to` here are **inclusive**
+/// (`sale_date >= from AND sale_date <= to`) — a "Today" league table that
+/// excluded today would be useless. Do not "tidy" this to the sibling
+/// convention without changing the UI's window helper in the same commit.
+async fn get_branch_ranking(
+    State(state): State<SharedState>,
+    Query(query): Query<ReportQuery>,
+) -> impl IntoResponse {
+    let (Some(from), Some(to)) = (query.from.clone(), query.to.clone()) else {
+        return bad("Missing 'from' and 'to' query parameters (YYYY-MM-DD format)");
+    };
+    if !db::valid_date(&from) || !db::valid_date(&to) {
+        return bad("Invalid 'from'/'to' — expected YYYY-MM-DD");
+    }
+    let (prev_from, prev_to) = match (&query.compare_from, &query.compare_to) {
+        (Some(cf), Some(ct)) => {
+            if !db::valid_date(cf) || !db::valid_date(ct) {
+                return bad("Invalid 'compare_from'/'compare_to' — expected YYYY-MM-DD");
+            }
+            (cf.clone(), ct.clone())
+        }
+        _ => match db::previous_window(&from, &to) {
+            Ok(w) => w,
+            Err(e) => return bad(&format!("{e}")),
+        },
+    };
+    let branch = effective_branch(&state, query.branch).map(|b| b as i64);
+    match db::branch_ranking(&*state.pool_arc(), &from, &to, &prev_from, &prev_to, branch).await {
+        Ok(ranking) => (StatusCode::OK, Json(json!(ranking))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Database error: {e}") })),
+        ),
     }
 }
 

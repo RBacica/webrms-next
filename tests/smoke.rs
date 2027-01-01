@@ -1315,3 +1315,109 @@ async fn reports_payments_and_hourly() {
     assert!(body.contains("\"hour\":9"), "{body}");
     assert!(body.contains("\"net\":500.0"), "{body}");
 }
+
+// ── Store ranking (branch league table) ─────────────────────────────────────
+
+#[tokio::test]
+async fn branch_ranking_totals_order_and_prior_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = webrms_next::db::init_pool(tmp.path()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO branches (id, name, short_name, is_ho, is_active) VALUES \
+         (2,'BoS A','A',0,1),(3,'BoS B','B',0,1),(4,'BoS C','C',0,1),(5,'Closed','X',0,0)")
+        .execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO items (id, upc, sku, description, cost, price1, is_active) \
+         VALUES (1,'5010677014205','S1','Jameson 1L',40.0,59.99,1)")
+        .execute(&pool).await.unwrap();
+    // Current window 2027-01-05..2027-01-06 — both days must count (inclusive 'to').
+    // gross: b3 345, b4 230, b2 115; inactive b5 must be excluded despite 999.
+    sqlx::query(
+        "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, cost_amount) VALUES \
+         (2,'5010677014205','2027-01-05',8.0,60.0,30.0),\
+         (2,'5010677014205','2027-01-06',7.0,55.0,30.0),\
+         (3,'5010677014205','2027-01-05',20.0,200.0,110.0),\
+         (3,'5010677014205','2027-01-06',15.0,145.0,85.0),\
+         (4,'5010677014205','2027-01-06',20.0,230.0,120.0),\
+         (5,'5010677014205','2027-01-06',99.0,999.0,500.0)")
+        .execute(&pool).await.unwrap();
+    // Comparison window 2027-01-03..2027-01-04: b3 300, b4 115, b2 none.
+    sqlx::query(
+        "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, cost_amount) VALUES \
+         (3,'5010677014205','2027-01-04',30.0,300.0,165.0),\
+         (4,'5010677014205','2027-01-04',10.0,115.0,60.0)")
+        .execute(&pool).await.unwrap();
+    // Hourly txns exist for b2 (10) and b3 (30); b4 has none → txns null, not 0.
+    // A branch with both hourly rows and sale rows must not double-count the money:
+    // 2 sale rows × 1 hourly row would inflate gross if the join were naive.
+    sqlx::query(
+        "INSERT INTO sales_hourly (branch_id, sale_date, hour, dow, station, txns, net) VALUES \
+         (2,'2027-01-05',10,2,1,10,115.0),\
+         (3,'2027-01-05',10,2,1,30,345.0)")
+        .execute(&pool).await.unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.role.mode = "hos".into();
+    let state = AppState::new(pool, cfg, tmp.path().to_path_buf());
+    let app = webrms_next::build_app(state);
+
+    let (st, body) = get(&app, "/api/reports/branch-ranking?from=2027-01-05&to=2027-01-06").await;
+    assert_eq!(st, StatusCode::OK, "ranking: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rows = v["branches"].as_array().expect("branches array");
+    assert_eq!(rows.len(), 3, "inactive branch 5 excluded: {body}");
+    assert_eq!(v["compared_from"], "2027-01-03", "derived prior window: {body}");
+    assert_eq!(v["compared_to"], "2027-01-04", "derived prior window: {body}");
+
+    // order: b3 345 → rank 1, b4 230 → 2, b2 115 → 3
+    assert_eq!(rows[0]["branch_id"], 3, "rank 1: {body}");
+    assert_eq!(rows[0]["rank"], 1, "{body}");
+    assert_eq!(rows[1]["branch_id"], 4, "rank 2: {body}");
+    assert_eq!(rows[2]["branch_id"], 2, "rank 3: {body}");
+
+    // inclusive 'to' — both days counted
+    let g: f64 = rows[0]["gross_total"].as_f64().unwrap();
+    assert!((g - 345.0).abs() < 0.01, "inclusive to — both days: {g} {body}");
+    let total: f64 = v["total_gross"].as_f64().unwrap();
+    assert!((total - 690.0).abs() < 0.01, "total gross: {total} {body}");
+
+    // GP% excl GST: b3 (300 − 195)/300 = 35%; b4 40%; b2 40%
+    let gp = |i: usize| rows[i]["gp_pct"].as_f64().unwrap();
+    assert!((gp(0) - 35.0).abs() < 0.01, "b3 gp: {body}");
+    assert!((gp(1) - 40.0).abs() < 0.01, "b4 gp: {body}");
+
+    // txns + avg sale; b4 has no hourly rows → null (never a false zero)
+    assert_eq!(rows[0]["txns"], 30, "{body}");
+    assert!((rows[0]["avg_sale"].as_f64().unwrap() - 11.5).abs() < 0.01, "{body}");
+    assert!(rows[1]["txns"].is_null(), "b4 txns null: {body}");
+    assert!(rows[1]["avg_sale"].is_null(), "b4 avg_sale null: {body}");
+
+    // prior-window deltas: b3 +15%, b4 +100%, b2 null (no prior sales)
+    assert!((rows[0]["change_pct"].as_f64().unwrap() - 15.0).abs() < 0.01, "{body}");
+    assert!((rows[1]["change_pct"].as_f64().unwrap() - 100.0).abs() < 0.01, "{body}");
+    assert!(rows[2]["change_pct"].is_null(), "b2 change null: {body}");
+    assert_eq!(rows[2]["prev_gross"], 0.0, "{body}");
+
+    // sale-day coverage + freshness
+    assert_eq!(rows[0]["sale_days"], 2, "{body}");
+    assert_eq!(rows[1]["sale_days"], 1, "{body}");
+    assert_eq!(rows[0]["last_sale_date"], "2027-01-06", "{body}");
+
+    // explicit comparison override (UI sends same-weekday-last-week for "Today")
+    let (st, body) = get(&app,
+        "/api/reports/branch-ranking?from=2027-01-05&to=2027-01-06&compare_from=2026-12-01&compare_to=2026-12-02").await;
+    assert_eq!(st, StatusCode::OK, "override: {body}");
+    let v2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v2["compared_from"], "2026-12-01", "{body}");
+    assert!(v2["branches"][0]["change_pct"].is_null(), "no rows in override window: {body}");
+
+    // bad dates → 400, not a 500
+    let (st, _) = get(&app, "/api/reports/branch-ranking?from=nope&to=2027-01-06").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "invalid date is a 400");
+
+    // one branch → still ranked (a BoS sees only the stores it has data for)
+    let (st, body) = get(&app, "/api/reports/branch-ranking?from=2027-01-05&to=2027-01-06&branch=4").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v3: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v3["branches"].as_array().unwrap().len(), 1, "{body}");
+}

@@ -1077,3 +1077,200 @@ pub async fn departments(pool: &SqlitePool) -> anyhow::Result<Vec<DeptInfo>> {
     ).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(id, name)| DeptInfo { id, name }).collect())
 }
+
+// ── Store (branch) ranking ──────────────────────────────────────────────────
+//
+// One row per active branch, ranked by gross sales over an INCLUSIVE [from, to]
+// window (every other report in this file treats `to` as exclusive — see the
+// handler doc-comment). Money comes from sales_daily, transaction counts from
+// sales_hourly; both are aggregated in their own subquery so a branch with N
+// sale-days and M hourly rows can never multiply the sums.
+
+#[derive(Debug, serde::Serialize, Clone)]
+pub struct BranchRank {
+    pub rank: i64,
+    pub branch_id: i64,
+    pub name: String,
+    pub short_name: String,
+    pub is_ho: bool,
+    pub gross_total: f64,
+    pub gross_excl_gst: f64,
+    pub cost: f64,
+    /// Gross profit %, GST-exclusive (gross/1.15 − cost). None when no sales.
+    pub gp_pct: Option<f64>,
+    pub units: f64,
+    /// None when the branch has no sales_hourly rows (never a false zero).
+    pub txns: Option<i64>,
+    pub sale_days: i64,
+    pub avg_sale: Option<f64>,
+    pub last_sale_date: Option<String>,
+    pub prev_gross: f64,
+    pub change_pct: Option<f64>,
+}
+
+#[derive(Debug, serde::Serialize, Clone)]
+pub struct BranchRanking {
+    pub from: String,
+    pub to: String,
+    pub compared_from: String,
+    pub compared_to: String,
+    pub total_gross: f64,
+    pub branches: Vec<BranchRank>,
+}
+
+struct SiteTotals {
+    branch_id: i64,
+    name: String,
+    short_name: String,
+    is_ho: bool,
+    gross: f64,
+    cost: f64,
+    units: f64,
+    sale_days: i64,
+    last_sale: Option<String>,
+    txns: i64,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// True for a parseable `YYYY-MM-DD` string.
+pub fn valid_date(s: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+/// The comparison window immediately preceding `[from, to]`, of equal length.
+pub fn previous_window(from: &str, to: &str) -> anyhow::Result<(String, String)> {
+    let f = chrono::NaiveDate::parse_from_str(from, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("invalid 'from' date: {from}"))?;
+    let t = chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("invalid 'to' date: {to}"))?;
+    let days = (t - f).num_days() + 1;
+    if days < 1 {
+        anyhow::bail!("'to' must not precede 'from'");
+    }
+    let prev_to = f - chrono::Duration::days(1);
+    let prev_from = prev_to - chrono::Duration::days(days - 1);
+    Ok((
+        prev_from.format("%Y-%m-%d").to_string(),
+        prev_to.format("%Y-%m-%d").to_string(),
+    ))
+}
+
+async fn site_totals(
+    pool: &SqlitePool,
+    from: &str,
+    to: &str,
+    branch: Option<i64>,
+) -> anyhow::Result<Vec<SiteTotals>> {
+    let mut qb = sqlx::QueryBuilder::new(
+        "SELECT b.id, COALESCE(b.name,''), COALESCE(b.short_name,''), b.is_ho, \
+                CAST(COALESCE(s.gross,0) AS REAL), CAST(COALESCE(s.cost,0) AS REAL), \
+                CAST(COALESCE(s.units,0) AS REAL), COALESCE(s.sale_days,0), s.last_sale_date, \
+                CAST(COALESCE(h.txns,0) AS INTEGER) \
+         FROM branches b \
+         LEFT JOIN (SELECT branch_id, SUM(revenue) AS gross, SUM(cost_amount) AS cost, \
+                           SUM(units) AS units, COUNT(DISTINCT sale_date) AS sale_days, \
+                           MAX(sale_date) AS last_sale_date \
+                    FROM sales_daily WHERE sale_date >= ",
+    );
+    qb.push_bind(from)
+        .push(" AND sale_date <= ")
+        .push_bind(to)
+        .push(" GROUP BY branch_id) s ON s.branch_id = b.id \
+              LEFT JOIN (SELECT branch_id, SUM(txns) AS txns FROM sales_hourly \
+                         WHERE sale_date >= ")
+        .push_bind(from)
+        .push(" AND sale_date <= ")
+        .push_bind(to)
+        .push(" GROUP BY branch_id) h ON h.branch_id = b.id \
+              WHERE b.is_active = 1");
+    if let Some(b) = branch {
+        qb.push(" AND b.id = ").push_bind(b);
+    }
+    qb.push(" ORDER BY COALESCE(s.gross,0) DESC, b.id");
+    let rows: Vec<(i64, String, String, bool, f64, f64, f64, i64, Option<String>, i64)> =
+        qb.build_query_as().fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(branch_id, name, short_name, is_ho, gross, cost, units, sale_days, last_sale, txns)| {
+            SiteTotals { branch_id, name, short_name, is_ho, gross, cost, units, sale_days, last_sale, txns }
+        })
+        .collect())
+}
+
+/// Rank active branches by gross sales in `[from, to]` (inclusive), with brief
+/// stats and a delta against `[prev_from, prev_to]`.
+pub async fn branch_ranking(
+    pool: &SqlitePool,
+    from: &str,
+    to: &str,
+    prev_from: &str,
+    prev_to: &str,
+    branch: Option<i64>,
+) -> anyhow::Result<BranchRanking> {
+    let current = site_totals(pool, from, to, branch).await?;
+    let prior = site_totals(pool, prev_from, prev_to, branch).await?;
+    let prev_by_branch: std::collections::HashMap<i64, f64> =
+        prior.into_iter().map(|p| (p.branch_id, p.gross)).collect();
+
+    let mut branches: Vec<BranchRank> = current
+        .into_iter()
+        .map(|t| {
+            let gross_excl_gst = t.gross / 1.15;
+            let prev_gross = prev_by_branch.get(&t.branch_id).copied().unwrap_or(0.0);
+            let gp_pct = if gross_excl_gst > 0.0 {
+                Some(round2((gross_excl_gst - t.cost) / gross_excl_gst * 100.0))
+            } else {
+                None
+            };
+            let txns = if t.txns > 0 { Some(t.txns) } else { None };
+            let avg_sale = txns.map(|n| round2(t.gross / n as f64));
+            let change_pct = if prev_gross > 0.0 {
+                Some(round2((t.gross - prev_gross) / prev_gross * 100.0))
+            } else {
+                None
+            };
+            BranchRank {
+                rank: 0, // assigned after sorting
+                branch_id: t.branch_id,
+                name: t.name,
+                short_name: t.short_name,
+                is_ho: t.is_ho,
+                gross_total: round2(t.gross),
+                gross_excl_gst: round2(gross_excl_gst),
+                cost: round2(t.cost),
+                gp_pct,
+                units: t.units,
+                txns,
+                sale_days: t.sale_days,
+                avg_sale,
+                last_sale_date: t.last_sale,
+                prev_gross: round2(prev_gross),
+                change_pct,
+            }
+        })
+        .collect();
+
+    // stable ordering: gross desc (already), ties by branch id asc
+    branches.sort_by(|a, b| {
+        b.gross_total
+            .partial_cmp(&a.gross_total)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.branch_id.cmp(&b.branch_id))
+    });
+    for (i, b) in branches.iter_mut().enumerate() {
+        b.rank = i as i64 + 1;
+    }
+
+    let total_gross = round2(branches.iter().map(|b| b.gross_total).sum());
+    Ok(BranchRanking {
+        from: from.to_string(),
+        to: to.to_string(),
+        compared_from: prev_from.to_string(),
+        compared_to: prev_to.to_string(),
+        total_gross,
+        branches,
+    })
+}
