@@ -59,38 +59,22 @@ impl Connector for Stub {
     async fn pull_pricing_groups(&self) -> anyhow::Result<Vec<LivePricingGroup>> { Ok(vec![]) }
     async fn pull_pricing_sets(&self) -> anyhow::Result<Vec<LivePricingSet>> { Ok(vec![]) }
 
-    /// Serves only the lines inside the requested window, in the caller's cursor
-    /// order, honouring `limit` so the paging loop is exercised. The cursor here
-    /// is "…|index" — the stub's stand-in for the real natural key.
+    /// Serves the lines inside the requested window, capped at `limit` — which is
+    /// all the caller may rely on: a full response means "range too big, split it".
     async fn pull_sales_window(
         &self,
         from: &str,
         to: &str,
-        after: &str,
         limit: i64,
     ) -> anyhow::Result<PullResult<LiveSaleLine>> {
-        let start: usize = after
-            .split('|')
-            .next_back()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let in_window: Vec<&LiveSaleLine> = self
+        let page: Vec<LiveSaleLine> = self
             .lines
             .iter()
             .filter(|l| l.sale_date.as_str() >= from && l.sale_date.as_str() <= to)
-            .collect();
-        let page: Vec<LiveSaleLine> = in_window
-            .iter()
-            .skip(start)
             .take(limit as usize)
             .map(|l| (*l).clone())
             .collect();
-        let next_key = if page.is_empty() {
-            None
-        } else {
-            Some(format!("0|0|0|{}", start + page.len()))
-        };
-        Ok(PullResult { rows: page, next_key })
+        Ok(PullResult { rows: page, next_key: None })
     }
 }
 
@@ -220,27 +204,51 @@ async fn a_sale_for_an_unknown_code_still_lands() {
 }
 
 #[tokio::test]
-async fn repull_pages_through_the_window() {
-    // limit is the real batch size, so this checks the loop rather than paging:
-    // a window larger than one batch must still land every line exactly once.
+async fn an_oversized_range_is_split_not_truncated() {
+    // A chunk pull that comes back at the cap cannot be trusted as complete, so
+    // the range is halved and retried until each piece fits. This is the path that
+    // replaced cursor paging — a keyset over a long range got a plan that never
+    // returned, and a truncated pull would silently under-report revenue.
+    //
+    // cap 3 with 2 lines on each of three days: no single day reaches the cap, but
+    // the wide ranges above them do.
     let tmp = tempfile::tempdir().expect("tempdir");
     let pool = webrms_next::db::init_pool(tmp.path()).await.expect("pool");
     seed_prereqs(&pool).await;
 
     let mut lines = Vec::new();
-    for i in 0..7 {
-        lines.push(line("5010677014205", "2026-12-01", 1.0, 10.0 * (i + 1) as f64, 1.0, "N"));
+    for (day, amount) in [("2026-12-01", 10.0), ("2026-12-01", 20.0),
+                          ("2026-12-02", 30.0), ("2026-12-02", 40.0),
+                          ("2026-12-05", 50.0), ("2026-12-05", 60.0)] {
+        lines.push(line("5010677014205", day, 1.0, amount, 1.0, "N"));
     }
     let stub = Stub { lines };
 
-    let n = webrms_next::ingest::repull_sales_window(&pool, &stub, "2026-12-01", "2026-12-31")
+    let n = webrms_next::ingest::repull_with_cap(&pool, &stub, "2026-12-01", "2026-12-07", 3)
         .await
-        .expect("repull");
-    assert_eq!(n, 7, "every line exactly once");
+        .expect("split repull");
+    assert_eq!(n, 6, "every line exactly once, despite the cap");
+
     let rev: f64 = sqlx::query_scalar("SELECT COALESCE(SUM(revenue),0) FROM sales_daily")
         .fetch_one(&pool)
         .await
         .unwrap();
-    let expected: f64 = (1..=7).map(|i| 10.0 * i as f64).sum();
-    assert!((rev - expected).abs() < 1e-6, "expected {expected}, got {rev}");
+    assert!((rev - 210.0).abs() < 1e-6, "10+20+30+40+50+60 = 210, got {rev}");
+
+    let days: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT sale_date) FROM sales_daily")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(days, 3, "three separate days, not one lumped bucket");
+
+    // and re-running it must still not double
+    let again = webrms_next::ingest::repull_with_cap(&pool, &stub, "2026-12-01", "2026-12-07", 3)
+        .await
+        .expect("second split repull");
+    assert_eq!(again, 6);
+    let rev2: f64 = sqlx::query_scalar("SELECT COALESCE(SUM(revenue),0) FROM sales_daily")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!((rev2 - 210.0).abs() < 1e-6, "idempotent under splitting too, got {rev2}");
 }

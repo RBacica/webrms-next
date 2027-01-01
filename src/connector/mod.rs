@@ -49,13 +49,17 @@ pub trait Connector: Send + Sync {
     /// Driven by `TransLines`, not `ItemMovement`: the latter has no row for
     /// ~1.9% of sale lines (December 2026: 2,288 lines, $57,820.58 — real lines
     /// with UPCs), so an `ItemMovement`-driven re-pull cannot fully reconcile.
-    /// `after` is the keyset cursor `branch|transno|station|line`, "" to start —
-    /// `TransLines` has no surrogate id, so the natural key is the cursor.
+    /// Returns at most `limit` lines with no ordering, and no cursor: a caller
+    /// that receives exactly `limit` rows must treat the range as too large to
+    /// trust and split it. Ordering by the natural key was tried first and is a
+    /// trap — a 4-column keyset over a ten-month range gets a plan that never
+    /// returns (measured: a week by date predicate answers in 0.75s, the same
+    /// volume through the keyset hung for minutes), while a plain date range uses
+    /// the `Logged` index and needs no sort at all.
     async fn pull_sales_window(
         &self,
         from: &str,
         to: &str,
-        after: &str,
         limit: i64,
     ) -> anyhow::Result<PullResult<LiveSaleLine>>;
     async fn pull_receipts(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveReceipt>>;

@@ -129,12 +129,6 @@ fn canonical_date(s: &str) -> anyhow::Result<String> {
     Ok(d.format("%Y-%m-%d").to_string())
 }
 
-/// Decode the sale re-pull cursor `branch|transno|station|line`; "" = from the start.
-fn parse_sales_cursor(after: &str) -> (i64, i64, i64, i64) {
-    let mut it = after.split('|');
-    let mut next = || it.next().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
-    (next(), next(), next(), next())
-}
 /// bool cell.
 fn gb(r: &tiberius::Row, i: usize) -> bool {
     if let Ok(Some(v)) = r.try_get::<bool, _>(i) { v }
@@ -492,7 +486,6 @@ impl Connector for HosConnector {
         &self,
         from: &str,
         to: &str,
-        after: &str,
         limit: i64,
     ) -> anyhow::Result<PullResult<LiveSaleLine>> {
         // Dates are interpolated into SQL (the driver has no bind for them here),
@@ -500,29 +493,22 @@ impl Connector for HosConnector {
         // can ever reach the query, whatever the caller passed.
         let from = canonical_date(from)?;
         let to = canonical_date(to)?;
-        let (b, t, s, l) = parse_sales_cursor(after);
         let mut client = self.connect().await?;
+        // No ORDER BY and no keyset: a caller wanting everything in the range gets
+        // it unordered, and a caller seeing exactly `limit` rows splits the range
+        // instead of paging. See the trait doc for why paging this is a trap.
         let sql = format!(
             "SELECT TOP {limit} CAST(tl.Branch AS INT), tl.UPC, CAST(tl.Quantity AS FLOAT), \
                     CAST(tl.Price AS FLOAT) * CAST(tl.Quantity AS FLOAT), CAST(tl.Cost AS FLOAT), \
-                    tl.LineType, CONVERT(varchar(10), th.Logged, 120), \
-                    CAST(tl.TransNo AS INT), CAST(tl.Station AS INT), CAST(tl.Line AS INT) \
+                    tl.LineType, CONVERT(varchar(10), th.Logged, 120) \
              FROM TransLines tl \
              JOIN TransHeaders th ON th.TransNo = tl.TransNo AND th.Branch = tl.Branch AND th.Station = tl.Station \
              WHERE th.TransStatus = 'C' \
-               AND th.Logged >= '{from}' AND th.Logged < DATEADD(day, 1, '{to}') \
-               AND ( tl.Branch > {b} \
-                  OR (tl.Branch = {b} AND tl.TransNo > {t}) \
-                  OR (tl.Branch = {b} AND tl.TransNo = {t} AND tl.Station > {s}) \
-                  OR (tl.Branch = {b} AND tl.TransNo = {t} AND tl.Station = {s} AND tl.Line > {l}) ) \
-             ORDER BY tl.Branch, tl.TransNo, tl.Station, tl.Line");
+               AND th.Logged >= '{from}' AND th.Logged < DATEADD(day, 1, '{to}')");
         let rows = query_rows(&mut client, &sql).await?;
-        let mut next_key = None;
-        let mut sales = Vec::with_capacity(rows.len());
-        for r in &rows {
-            // cursor = the row's own natural key, in the query's sort order
-            next_key = Some(format!("{}|{}|{}|{}", gi(r, 0), gi(r, 7), gi(r, 8), gi(r, 9)));
-            sales.push(LiveSaleLine {
+        let sales = rows
+            .iter()
+            .map(|r| LiveSaleLine {
                 branch_id: gi32(r, 0),
                 upc: gstr(r, 1),
                 units: gf(r, 2),
@@ -530,9 +516,9 @@ impl Connector for HosConnector {
                 cost: gf(r, 4),
                 line_type: gstr(r, 5),
                 sale_date: gstr(r, 6),
-            });
-        }
-        Ok(PullResult { rows: sales, next_key })
+            })
+            .collect();
+        Ok(PullResult { rows: sales, next_key: None })
     }
 
     async fn pull_receipts(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveReceipt>> {

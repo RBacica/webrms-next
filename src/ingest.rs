@@ -217,52 +217,103 @@ async fn apply_sale(
 /// revenue defect is still live on any instance that was seeded before the fix.
 /// The cursor cannot repair that; a bounded re-pull can.
 ///
-/// Why it deletes first: `sales_daily` is an ADD aggregate, so re-pulling a
-/// window on top of the rows already there would double every figure. Clearing
-/// the window also makes the command idempotent — safe to re-run.
-///
 /// Driven by `TransLines` (see `Connector::pull_sales_window`), which recovers the
 /// ~1.9% of lines the `ItemMovement` join drops.
+///
+/// Chunked by week, and each chunk is pulled whole *before* anything is cleared,
+/// then cleared and re-added in one transaction. So a chunk is either fully
+/// replaced or left exactly as it was — a failed or truncated pull can never leave
+/// a range half-cleared. `sales_daily` is an ADD aggregate, so re-adding without
+/// clearing would double every figure in the range; clearing is also what makes
+/// the command idempotent.
 pub async fn repull_sales_window<C: Connector + ?Sized>(
     pool: &SqlitePool,
     conn: &C,
     from: &str,
     to: &str,
 ) -> anyhow::Result<u64> {
-    let cleared = sqlx::query("DELETE FROM sales_daily WHERE sale_date >= ?1 AND sale_date <= ?2")
-        .bind(from)
-        .bind(to)
-        .execute(pool)
-        .await?
-        .rows_affected();
-    tracing::info!("repull: cleared {cleared} sales_daily rows for {from}..{to}");
+    repull_with_cap(pool, conn, from, to, REPULL_BATCH).await
+}
 
-    const REPULL_BATCH: i64 = 20_000;
-    let mut cursor = String::new();
+/// Rows a single chunk pull may return. A week of the busiest month is ~25k
+/// lines, so a normal week arrives in one query; hitting this means the range
+/// holds more than one response and must be split.
+const REPULL_BATCH: i64 = 100_000;
+
+/// Days per top-level chunk.
+const REPULL_CHUNK_DAYS: i64 = 7;
+
+/// `repull_sales_window` with an explicit cap, so tests can force the split path
+/// with a handful of rows instead of a hundred thousand.
+pub async fn repull_with_cap<C: Connector + ?Sized>(
+    pool: &SqlitePool,
+    conn: &C,
+    from: &str,
+    to: &str,
+    cap: i64,
+) -> anyhow::Result<u64> {
+    let start = parse_day(from)?;
+    let end = parse_day(to)?;
+    anyhow::ensure!(start <= end, "from ({from}) is after to ({to})");
+
+    // A work list rather than recursion: an async fn that calls itself has an
+    // unbounded future type (E0391). Seeded with week chunks, newest first so
+    // popping works through the range in date order.
+    let mut pending: Vec<(chrono::NaiveDate, chrono::NaiveDate)> = Vec::new();
+    let mut day = start;
+    while day <= end {
+        let chunk_end = std::cmp::min(day + chrono::Duration::days(REPULL_CHUNK_DAYS - 1), end);
+        pending.push((day, chunk_end));
+        day = chunk_end + chrono::Duration::days(1);
+    }
+    pending.reverse();
+
     let mut total: u64 = 0;
-    loop {
-        let batch = conn.pull_sales_window(from, to, &cursor, REPULL_BATCH).await?;
+    while let Some((f, t)) = pending.pop() {
+        let fs = f.format("%Y-%m-%d").to_string();
+        let ts = t.format("%Y-%m-%d").to_string();
+
+        let batch = conn.pull_sales_window(&fs, &ts, cap).await?;
         let n = batch.rows.len();
-        if n == 0 {
-            break;
+        if n as i64 >= cap {
+            // A full response: the range may hold more lines than we asked for, so
+            // this pull cannot be trusted as complete. Split it and retry — paging
+            // instead means a keyset over a long range, whose plan does not return.
+            // Nothing has been cleared, so a split costs only the wasted query.
+            if f >= t {
+                anyhow::bail!(
+                    "a single day ({fs}) returned {n} sale lines, at the {cap} cap — raise REPULL_BATCH"
+                );
+            }
+            let mid = f + chrono::Duration::days((t - f).num_days() / 2);
+            pending.push((mid + chrono::Duration::days(1), t)); // tail first…
+            pending.push((f, mid)); // …so the head comes off next
+            continue;
         }
+
+        // Complete in hand: clear and re-add in ONE transaction, so the range is
+        // either fully replaced or left exactly as it was.
         let mut tx = pool.begin().await?;
+        let cleared =
+            sqlx::query("DELETE FROM sales_daily WHERE sale_date >= ?1 AND sale_date <= ?2")
+                .bind(&fs)
+                .bind(&ts)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         for s in &batch.rows {
             apply_sale(&mut tx, s).await?;
         }
         tx.commit().await?;
+        tracing::info!("repull: {fs}..{ts}: cleared {cleared}, re-pulled {n} lines");
         total += n as u64;
-        tracing::info!("repull: +{n} lines (total {total})");
-        // advance only on a genuine move, so a stuck cursor cannot spin forever
-        match batch.next_key {
-            Some(k) if k != cursor => cursor = k,
-            _ => break,
-        }
-        if n < REPULL_BATCH as usize {
-            break;
-        }
     }
     Ok(total)
+}
+
+fn parse_day(s: &str) -> anyhow::Result<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+        .map_err(|e| anyhow::anyhow!("bad date '{s}': expected YYYY-MM-DD ({e})"))
 }
 
 pub async fn ingest_receipts<C: Connector + ?Sized>(pool: &SqlitePool, conn: &C, source: &str) -> anyhow::Result<u64> {
