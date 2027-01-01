@@ -326,37 +326,9 @@ fn promo_math(price1: f64, avg_cost: f64, promo_price: f64) -> (Option<f64>, Opt
     (discount, gp)
 }
 
-/// FIFO-blended average cost from receipt layers, blended with master cost.
-/// Ported verbatim from WebRMS (fifo_blend_avg_cost).
-fn fifo_blend_avg_cost(layers: &[(f64, f64)], soh: f64, master_cost: f64) -> (f64, &'static str) {
-    if soh <= 0.0 || layers.is_empty() {
-        return (master_cost, "master");
-    }
-    let mut remaining = soh;
-    let mut cost = 0.0f64;
-    let mut covered = 0.0f64;
-    for (qty, unit_cost) in layers {
-        if *qty <= 0.0 {
-            continue;
-        }
-        let take = remaining.min(*qty);
-        if take > 0.0 {
-            cost += take * unit_cost;
-            covered += take;
-            remaining -= take;
-        }
-        if remaining <= 0.0 {
-            break;
-        }
-    }
-    if remaining <= 0.0 {
-        (cost / covered, "fifo")
-    } else {
-        // blend: covered portion at fifo cost, rest at master
-        let total = cost + remaining * master_cost;
-        (total / soh, "blend")
-    }
-}
+// Cost derivation moved to `crate::cost` (fifo_blend_avg_cost, net_layers,
+// receipt_cost) so reports and promotions share one implementation and one
+// documented basis. Its unit tests moved with it.
 
 /// Item detail rows for one promotion (resolved UPCs + cost/price math).
 pub async fn promotion_items(
@@ -419,26 +391,11 @@ pub async fn promotion_items(
         .fetch_optional(pool)
         .await?;
         let Some((idesc, master_cost, price1, _pack)) = meta else { continue };
-        // FIFO layers from receipt_lines (goods-in 'G' + 'I'), latest first
-        let layers: Vec<(f64, f64)> = sqlx::query_as(
-            "SELECT rl.quantity, COALESCE(rl.unit_cost, 0) FROM receipt_lines rl \
-             JOIN receipts r ON r.id = rl.receipt_id \
-             WHERE rl.upc = ?1 AND r.trans_type IN ('G','I') AND rl.quantity > 0 \
-             ORDER BY r.id DESC LIMIT 200",
-        )
-        .bind(upc)
-        .fetch_all(pool)
-        .await?;
-        let soh: f64 = match branch {
-            Some(b) => sqlx::query_scalar("SELECT qty FROM stock_current WHERE upc = ?1 AND branch_id = ?2")
-                .bind(upc).bind(b).fetch_optional(pool).await?.unwrap_or(0.0),
-            None => 0.0, // no single branch → master cost (no reliable SOH)
-        };
-        let (avg_cost, source) = if soh > 0.0 && !layers.is_empty() {
-            fifo_blend_avg_cost(&layers, soh, master_cost)
-        } else {
-            (master_cost, "master")
-        };
+        // Our own receipt-derived cost. Previously this fell back to master cost
+        // whenever no single branch was given, so the group view never used the
+        // method at all; it now blends each branch holding stock and weights by
+        // quantity, and nets supplier returns (trans_type 'Z') off the layers.
+        let (avg_cost, source) = crate::cost::receipt_cost(pool, upc, branch, master_cost).await?;
         let (discount_pct, gp_pct) = promo_math(price1, avg_cost, price);
         items.push(PromotionItem {
             upc: upc.clone(),
@@ -547,57 +504,4 @@ mod tests {
         assert!(g.is_none());
     }
 
-    #[test]
-    fn fifo_fully_covered_single_layer() {
-        let layers = [(156.0, 40.73)];
-        let (avg, src) = fifo_blend_avg_cost(&layers, 94.0, 40.35);
-        assert_eq!(src, "fifo");
-        assert!((avg - 40.73).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fifo_fully_covered_multi_layer() {
-        let layers = [(60.0, 10.0), (80.0, 20.0)];
-        let (avg, src) = fifo_blend_avg_cost(&layers, 100.0, 15.0);
-        assert_eq!(src, "fifo");
-        assert!((avg - 14.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fifo_partial_blends_with_master() {
-        let layers = [(40.0, 10.0)];
-        let (avg, src) = fifo_blend_avg_cost(&layers, 100.0, 20.0);
-        assert_eq!(src, "blend");
-        assert!((avg - 16.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fifo_partial_crosses_layer_boundary() {
-        let layers = [(30.0, 10.0), (30.0, 20.0)];
-        let (avg, src) = fifo_blend_avg_cost(&layers, 50.0, 99.0);
-        assert_eq!(src, "fifo");
-        assert!((avg - 14.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fifo_no_receipts_uses_master() {
-        let (avg, src) = fifo_blend_avg_cost(&[], 10.0, 42.0);
-        assert_eq!(src, "master");
-        assert!((avg - 42.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fifo_zero_soh_uses_master() {
-        let (avg, src) = fifo_blend_avg_cost(&[(100.0, 5.0)], 0.0, 42.0);
-        assert_eq!(src, "master");
-        assert!((avg - 42.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fifo_zero_quantity_layers_ignored() {
-        let layers = [(0.0, 50.0), (10.0, 5.0)];
-        let (avg, src) = fifo_blend_avg_cost(&layers, 10.0, 42.0);
-        assert_eq!(src, "fifo");
-        assert!((avg - 5.0).abs() < 1e-9);
-    }
 }

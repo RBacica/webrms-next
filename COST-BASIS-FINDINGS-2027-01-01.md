@@ -101,10 +101,41 @@ Branch-14 stock on hand, by basis (for scale):
 | basis | value |
 |---|---|
 | master (what stock valuation uses today) | $661,593.60 |
-| FIFO blend, layers newest-first (as coded) | $654,254.82 |
-| FIFO blend, layers oldest-first | $650,502.06 |
+| FIFO blend, layers newest-first (**the correct FIFO remainder**) | $654,254.82 |
+| same walk oldest-first (a LIFO remainder, for contrast) | $650,502.06 |
 | `items.cost_ave` | $661,156.73 |
 
-Also open: `fifo_blend_avg_cost()` consumes layers newest-first, so it is LIFO wearing a
-FIFO name — one bad recent receipt drags the whole on-hand cost (Disaronno's newest layer
-is 6 @ 96.50, exactly 2× every other layer).
+**Correction (same day).** An earlier version of this note called the newest-first walk
+"LIFO wearing a FIFO name". That was wrong. Under FIFO the *oldest* deliveries sell first,
+so the units still on hand are the **newest** deliveries — walking the newest layers first
+is exactly the FIFO remainder valuation, and the function is correctly named. (Walking the
+oldest layers instead would be the LIFO remainder, which is the $650,502.06 row above.)
+
+---
+
+## 4. Fixed in our code the same day (all inside WebRMS-Next)
+
+Everything here was avoidable distortion in our own cost derivation, not a POS problem.
+
+**a. Layers were ordered by `receipts.id`, which does not track time.** The live data has
+**313 of 3,941 receipts whose id order disagrees with their `logged` timestamp**, so layers
+were being consumed in the wrong sequence. Now ordered by `r.logged DESC, r.id DESC`.
+
+**b. Supplier returns were ignored.** Returns are `receipts.trans_type = 'Z'` with *positive*
+quantities (37 lines, 200.2 units, $3,184.87), and `trans_type IN ('G','I')` excluded them
+entirely, so returned units stayed in the layer pool as though they were still available —
+which overstates cost when the return came off a newer delivery. They are now netted off the
+newest layers first (`cost::net_layers`), the assumption consistent with the remainder
+valuation. 33 of the 37 returned items also hold layers, so it bites.
+
+**c. The method never engaged at group level.** With no branch, `soh` was hardcoded 0, so
+every group-view cost fell back to the POS master cost. It now blends each branch holding
+stock and weights by that branch's quantity (`cost::receipt_cost`).
+
+**d. Cost derivation moved to `src/cost.rs`** — one implementation with its unit tests
+(12), shared by promotions and, from here, the reports.
+
+Combined effect on the live data, all branches on hand: **$3,462,734.78 → $3,462,673.72
+(−$61.06)**, with 14 items moving by more than 50c (largest $21.30). Small in aggregate
+because these are correctness fixes, not changes of basis — the money sits in the
+master-cost errors (§1) and the basis choice (§3).

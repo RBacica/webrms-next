@@ -543,7 +543,59 @@ async fn promotions_list_pages_and_searches() {
     assert_eq!(v["has_more"], false);
 }
 
-// ── P2-5: reports — daily/depts/overview/movers/dept-weekly over sales_daily ─
+#[tokio::test]
+async fn promotion_item_cost_comes_from_our_receipt_layers() {
+    // Guard for two defects fixed together on 2027-01-01:
+    //  1. At group level (no branch) the cost silently fell back to the POS
+    //     master cost, so the method never engaged on a HoS view.
+    //  2. Supplier returns (receipts.trans_type 'Z') were ignored, leaving
+    //     returned units in the layer pool.
+    // Fixture: older delivery 10 @ 20.00 (1 Nov), newer 10 @ 30.00 (1 Dec),
+    // then 4 returned. Ordering is by the receipt timestamp, so the ids here are
+    // deliberately NOT in id order — that is what the first version of this test
+    // got wrong (it assumed id order tracked time).
+    //   netted layers = [(6, 30), (10, 20)]; 10 on hand = 6@30 + 4@20 = 26.00
+    // Ignoring the return would read 30.00; ignoring the layers would read the
+    // master cost 40.00.
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move {
+        seed_promo_data(&pool).await;
+        sqlx::query(
+            "INSERT INTO stock_current (branch_id, upc, qty, as_of, source) \
+             VALUES (2, '5010677014205', 10.0, '2027-01-01', 'seed')",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) VALUES \
+             (901, 2, 901, 1, 'G', 200.00, '2026-11-01 10:00:00'), \
+             (900, 2, 900, 1, 'G', 500.00, '2026-12-01 10:00:00'), \
+             (902, 2, 902, 1, 'Z', 120.00, '2026-12-15 10:00:00')",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) VALUES \
+             (900, '5010677014205', 10.0, 30.0, 300.0), \
+             (901, '5010677014205', 10.0, 20.0, 200.0), \
+             (902, '5010677014205',  4.0, 30.0, 120.0)",
+        ).execute(&pool).await.unwrap();
+    })).await;
+
+    // group level (no branch): must use our layers, not the master cost
+    let (status, body) = get(&app, "/api/promotions/items?id=pc-1").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let item = &v["items"][0];
+    assert_eq!(item["upc"], "5010677014205");
+    assert_eq!(item["cost_source"], "fifo", "group level must use receipt layers: {body}");
+    let cost = item["avg_cost"].as_f64().unwrap();
+    assert!((cost - 26.0).abs() < 1e-6, "6@30 + 4@20 = 26.00, got {cost}: {body}");
+
+    // and the same figure when scoped to the branch that holds the stock
+    let (status, body) = get(&app, "/api/promotions/items?id=pc-1&branch=2").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let cost = v["items"][0]["avg_cost"].as_f64().unwrap();
+    assert!((cost - 26.0).abs() < 1e-6, "branch scope must match, got {cost}: {body}");
+}
+
+// ── P2-5: reports — daily/depts/overview/movers/dept-weekly over sales_daily ──
 
 async fn seed_report_data(pool: &sqlx::SqlitePool) {
     sqlx::query("INSERT INTO branches (id, name, is_ho) VALUES (1, 'HoS', 1), (2, 'BoS', 0)")

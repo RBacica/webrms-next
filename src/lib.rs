@@ -1,6 +1,7 @@
 pub mod backup;
 pub mod config;
 pub mod connector;
+pub mod cost;
 pub mod db;
 pub mod doctor;
 pub mod fallback;
