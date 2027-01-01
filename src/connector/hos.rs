@@ -437,9 +437,15 @@ impl Connector for HosConnector {
     async fn pull_sales(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveSaleLine>> {
         let mut client = self.connect().await?;
         let since: i64 = hw.last_key.as_deref().unwrap_or("0").parse().unwrap_or(0);
+        // revenue = LINE TOTAL (Price x Quantity). tl.Price is the per-unit price
+        // (== Items.Price1 on non-promo lines); the line total reconciles exactly to
+        // SUM(TransHeaders.TotalAfterTax) for the same tickets. Storing Price alone
+        // understated every gross/GP figure by ~12% — see
+        // CONNECTOR-SALES-DEFECTS-2027-01-01.md. Cost stays per-unit here; ingest
+        // multiplies it by units (cost_amount = cost * units).
         let sql = format!(
             "SELECT TOP {limit} mv.ID, CAST(mv.Branch AS INT), mv.UPC, CAST(tl.Quantity AS FLOAT), \
-                    CAST(tl.Price AS FLOAT), CAST(tl.Cost AS FLOAT), tl.LineType, CONVERT(varchar(10), th.Logged, 120) \
+                    CAST(tl.Price AS FLOAT) * CAST(tl.Quantity AS FLOAT), CAST(tl.Cost AS FLOAT), tl.LineType, CONVERT(varchar(10), th.Logged, 120) \
              FROM ItemMovement mv \
              JOIN TransLines tl ON tl.UPC = mv.UPC AND tl.TransNo = mv.TransNo \
                                   AND tl.Branch = mv.Branch AND tl.Station = mv.Station \
