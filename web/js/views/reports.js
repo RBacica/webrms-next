@@ -67,6 +67,26 @@ export async function render(el, { API, SERVER }) {
     })
     .catch(() => { /* filter is optional */ });
 
+  // Branch focus: populate for a group install and re-run the report on change,
+  // so picking a branch is not a dead control.
+  const rpBranch = $("rp-branch");
+  if (rpBranch) {
+    if (!SERVER.branch) {
+      API.get("/api/branches")
+        .then((r) => {
+          for (const b of r.branches || []) {
+            if (b.is_ho) continue;
+            const o = document.createElement("option");
+            o.value = b.id;
+            o.textContent = b.name;
+            rpBranch.appendChild(o);
+          }
+        })
+        .catch(() => { /* selector stays at All branches */ });
+    }
+    rpBranch.onchange = () => run();
+  }
+
   function showDeptFilter(show) {
     const sel = $("rp-dept-filter");
     if (sel) sel.style.display = show ? "" : "none";
@@ -218,8 +238,12 @@ export async function render(el, { API, SERVER }) {
       $("#rp-from").value = w.from;
       $("#rp-to").value = w.to;
     }
+    // The branch filter has to reach this call too: it was the one report in
+    // this view that ignored the selector, so choosing a branch re-rendered the
+    // same nine stores (the endpoint filters correctly — it was simply never
+    // asked with a branch).
     const d = await API.get(
-      `/api/reports/branch-ranking?from=${w.from}&to=${w.to}&compare_from=${w.cf}&compare_to=${w.ct}`);
+      `/api/reports/branch-ranking?from=${w.from}&to=${w.to}&compare_from=${w.cf}&compare_to=${w.ct}${branchQ()}`);
     const rows = (d.branches || []).slice();
     const key = rankSort === "txns" ? (r) => r.txns || 0
       : rankSort === "gp" ? (r) => (r.gp_pct == null ? -999 : r.gp_pct)
@@ -324,9 +348,14 @@ export async function render(el, { API, SERVER }) {
 function tbl(head, body) {
   return `<div class="table-wrap"><table><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
+/* Branch focus. A group install gets every branch appended from
+   /api/branches (which had no caller anywhere in the UI before); a branch
+   install only holds its own data, so it gets one fixed option. The values are
+   explicit — the previous single option had no value attribute and only worked
+   because a valueless option's value falls back to its text. */
 function branchOpts(server) {
-  if (server.branch) return `<option>${server.branch}</option>`;
-  return `<option value="ALL">All branches</option><option value="">—</option>`;
+  if (server.branch) return `<option value="${server.branch}">Branch ${server.branch}</option>`;
+  return `<option value="ALL">All branches</option>`;
 }
 // Local calendar date (YYYY-MM-DD). toISOString() is UTC and would name
 // yesterday for any NZ evening, which breaks every date default in this view.
