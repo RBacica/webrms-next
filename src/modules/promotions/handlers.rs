@@ -2,7 +2,7 @@
 //
 // Endpoints:
 //   GET /api/promotions/engine   -> { engine: "Rules_Based"|"Standard" }
-//   GET /api/promotions/list     ?branch=
+//   GET /api/promotions/list     ?branch=&q=&limit=&offset=  (paged)
 //   GET /api/promotions/items    ?id=&branch=
 //   GET /api/promotions/effectiveness ?from&to&branch
 
@@ -25,12 +25,22 @@ pub fn routes() -> axum::Router<SharedState> {
         .route("/api/promotions/effectiveness", axum::routing::get(effectiveness))
 }
 
+/// Default page size for /api/promotions/list. The full list is 29k rows /
+/// ~6 MB on real data, which is past the point a browser table is useful
+/// anyway, so the endpoint pages and the view searches inside it.
+const PROMO_PAGE: i64 = 50;
+const PROMO_PAGE_MAX: i64 = 500;
+
 #[derive(Deserialize)]
 struct PromoQuery {
     branch: Option<i32>,
     from: Option<String>,
     to: Option<String>,
     id: Option<String>,
+    /// Free-text filter: description, UPC/set text, or rule id.
+    q: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 async fn get_engine(State(state): State<SharedState>) -> impl IntoResponse {
@@ -46,18 +56,27 @@ async fn list_promotions(
     Query(query): Query<PromoQuery>,
 ) -> impl IntoResponse {
     let branch = effective_branch(&state, query.branch);
-    match db::list_promotions(&*state.pool_arc(), branch).await {
-        Ok(list) => {
+    let limit = query.limit.unwrap_or(PROMO_PAGE).clamp(1, PROMO_PAGE_MAX);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let q = query.q.as_deref();
+    match db::list_promotions_page(&*state.pool_arc(), branch, q, limit, offset).await {
+        Ok((list, total, active, inactive)) => {
             let engine = db::pricing_engine(&*state.pool_arc()).await;
-            let (active, inactive): (Vec<_>, Vec<_>) =
-                list.iter().partition(|p| p.active);
+            let returned = list.len() as i64;
             (
                 StatusCode::OK,
                 Json(json!({
                     "engine": engine,
-                    "total": list.len(),
-                    "active": active.len(),
-                    "inactive": inactive.len(),
+                    // total/active/inactive describe the whole filtered set,
+                    // not this page, so the header stays honest when paged
+                    "total": total,
+                    "active": active,
+                    "inactive": inactive,
+                    "returned": returned,
+                    "limit": limit,
+                    "offset": offset,
+                    "q": q.unwrap_or(""),
+                    "has_more": offset + returned < total,
                     "promotions": list,
                 })),
             )

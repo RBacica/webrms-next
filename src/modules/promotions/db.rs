@@ -105,46 +105,107 @@ pub async fn pricing_engine(pool: &SqlitePool) -> String {
 
 /// Unified active-promotion list for the given branch (empty = all).
 pub async fn list_promotions(pool: &SqlitePool, branch: Option<i32>) -> anyhow::Result<Vec<Promotion>> {
+    Ok(list_promotions_page(pool, branch, None, -1, 0).await?.0)
+}
+
+type PromoRow = (
+    i64,
+    String,
+    String,
+    String,
+    f64,
+    Option<String>,
+    Option<String>,
+    Option<i32>,
+    i64,
+    String,
+);
+
+/// Filters shared by the count and the page query: branch scope, plus a
+/// free-text term matched against the description, the UPC/set text and the
+/// rule id (so a search for "2808" finds the rule by its source key).
+fn push_promo_filters(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    branch: Option<i32>,
+    q: Option<&str>,
+) {
+    if let Some(b) = branch {
+        qb.push(" AND (branch_scope IS NULL OR branch_scope = ")
+            .push_bind(b)
+            .push(")");
+    }
+    if let Some(term) = q.map(str::trim).filter(|t| !t.is_empty()) {
+        let like = format!("%{term}%");
+        qb.push(" AND (description LIKE ")
+            .push_bind(like.clone())
+            .push(" OR sequence_match LIKE ")
+            .push_bind(like.clone())
+            .push(" OR CAST(id AS TEXT) LIKE ")
+            .push_bind(like)
+            .push(")");
+    }
+}
+
+fn scope_of(ctype: &str, sm: &str) -> String {
+    if ctype.trim().eq_ignore_ascii_case("PROSET") {
+        "SET".into()
+    } else if sm.contains('|') {
+        "GROUP".into()
+    } else {
+        "UPC".into()
+    }
+}
+
+fn map_promo(
+    (id, desc, ctype, sm, price, from, to, br, active, kind): PromoRow,
+) -> Promotion {
+    Promotion {
+        id: format!("pc-{id}"),
+        description: desc,
+        scope: scope_of(&ctype, &sm),
+        product: sm,
+        price,
+        from_date: from,
+        to_date: to,
+        branch: br,
+        active: active == 1,
+        engine: if kind == "rbp_condition" { "Rules_Based".into() } else { "Standard".into() },
+    }
+}
+
+/// One page of promotions, plus the counts over the whole *filtered* set.
+///
+/// The counts have to come from the filtered set rather than the page, or a
+/// paged view reports "12 active" for a 50-row page and puts a wrong total in
+/// the header. `limit < 0` means no limit (the full-list entry point).
+pub async fn list_promotions_page(
+    pool: &SqlitePool,
+    branch: Option<i32>,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<(Vec<Promotion>, i64, i64, i64)> {
+    let mut cb = sqlx::QueryBuilder::new(
+        "SELECT COUNT(*), CAST(COALESCE(SUM(is_active), 0) AS INTEGER) FROM promo_rules WHERE 1=1",
+    );
+    push_promo_filters(&mut cb, branch, q);
+    let (total, active): (i64, i64) = cb.build_query_as().fetch_one(pool).await?;
+
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT id, COALESCE(description, ''), COALESCE(condition_type, ''), \
                 COALESCE(sequence_match, ''), CAST(COALESCE(adjustment_value, 0) AS REAL), \
                 effective_start, effective_end, branch_scope, is_active, kind \
          FROM promo_rules WHERE 1=1",
     );
-    if let Some(b) = branch {
-        qb.push(" AND (branch_scope IS NULL OR branch_scope = ").push_bind(b).push(")");
-    }
+    push_promo_filters(&mut qb, branch, q);
     qb.push(" ORDER BY is_active DESC, description");
-    let rows: Vec<(i64, String, String, String, f64, Option<String>, Option<String>, Option<i32>, i64, String)> =
-        qb.build_query_as().fetch_all(pool).await?;
+    if limit >= 0 {
+        qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+    }
+    let rows: Vec<PromoRow> = qb.build_query_as().fetch_all(pool).await?;
 
-    let scope_of = |ctype: &str, sm: &str| -> String {
-        if ctype.trim().eq_ignore_ascii_case("PROSET") {
-            "SET".into()
-        } else if sm.contains('|') {
-            "GROUP".into()
-        } else {
-            "UPC".into()
-        }
-    };
-
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, desc, ctype, sm, price, from, to, br, active, kind)| Promotion {
-                id: format!("pc-{id}"),
-                description: desc,
-                scope: scope_of(&ctype, &sm),
-                product: sm,
-                price,
-                from_date: from,
-                to_date: to,
-                branch: br,
-                active: active == 1,
-                engine: if kind == "rbp_condition" { "Rules_Based".into() } else { "Standard".into() },
-            },
-        )
-        .collect())
+    let page = rows.into_iter().map(map_promo).collect();
+    Ok((page, total, active, total - active))
 }
 
 /// Units + net for a UPC in [start, end): promo window = promo_units (S-lines

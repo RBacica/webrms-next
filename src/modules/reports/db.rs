@@ -397,8 +397,13 @@ pub async fn overview(pool: &SqlitePool, branch: Option<i64>) -> anyhow::Result<
     // 7-day window for scanback + GP
     let (wk_gross, wk_cost, _) = sum_window(pool, &wk_from, &wk_to, branch).await?;
     let scanback = scanback_window(pool, &wk_from, &wk_to, branch).await?;
-    let gp_incl_scanback = if wk_gross > 0.0 {
-        (wk_gross - wk_cost + scanback) / wk_gross * 100.0
+    // GP% on the GST-EXCLUSIVE basis, matching branch_ranking(): revenue is
+    // stored GST-inclusive, cost is not. Dividing by the inclusive figure
+    // inflates GP by the whole GST share — measured at ~10 points on this
+    // data (group 7-day: 29.61% inclusive vs 19.06% exclusive).
+    let wk_gross_excl = wk_gross / 1.15;
+    let gp_incl_scanback = if wk_gross_excl > 0.0 {
+        (wk_gross_excl - wk_cost + scanback) / wk_gross_excl * 100.0
     } else {
         0.0
     };

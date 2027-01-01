@@ -492,6 +492,57 @@ async fn promotions_list_and_effectiveness() {
     assert!((s["uplift_units"].as_f64().unwrap() - 2.0).abs() < 1e-9);
 }
 
+#[tokio::test]
+async fn promotions_list_pages_and_searches() {
+    let (app, _tmp) = seed_app_with(|pool| Box::pin(async move {
+        seed_promo_data(&pool).await;
+        // three more rules: one active (Bacardi UPC), two inactive
+        sqlx::query(
+            "INSERT INTO promo_rules (id, kind, source, source_key, description, payload, sequence_match, \
+                    condition_type, adjustment_type, adjustment_value, effective_start, effective_end, branch_scope, is_active) VALUES \
+             (2, 'promo', 'connector', 'k2', 'Corona 12pk Special', '{}', '5010677025812', 'RETAIL', 'ABS', 39.99, NULL, NULL, NULL, 1), \
+             (3, 'promo', 'connector', 'k3', 'Old Xmas Mixer Deal', '{}', '5010677014205', 'RETAIL', 'ABS', 25.00, NULL, NULL, NULL, 0), \
+             (4, 'promo', 'connector', 'k4', 'Discontinued Gin Deal', '{}', '5010677014205', 'RETAIL', 'ABS', 30.00, NULL, NULL, NULL, 0)",
+        ).execute(&pool).await.unwrap();
+    })).await;
+
+    // page 1: the counts must describe the whole set, not the 2 rows returned
+    let (status, body) = get(&app, "/api/promotions/list?limit=2").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["total"], 4, "body: {body}");
+    assert_eq!(v["active"], 2, "active must count the filtered set, not the page");
+    assert_eq!(v["inactive"], 2);
+    assert_eq!(v["returned"], 2);
+    assert_eq!(v["has_more"], true);
+    assert_eq!(v["promotions"].as_array().unwrap().len(), 2);
+
+    // last page
+    let (_, body) = get(&app, "/api/promotions/list?limit=2&offset=2").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["returned"], 2, "body: {body}");
+    assert_eq!(v["has_more"], false);
+
+    // search by description, case-insensitive
+    let (_, body) = get(&app, "/api/promotions/list?q=corona").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["total"], 1, "body: {body}");
+    assert_eq!(v["active"], 1);
+    assert_eq!(v["promotions"][0]["description"], "Corona 12pk Special");
+
+    // search by UPC text narrows to the rules carrying that product
+    let (_, body) = get(&app, "/api/promotions/list?q=5010677014205").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["total"], 3, "ABS 2x + the two inactive Jameson deals: {body}");
+
+    // a search with no hits reports zero rather than falling back to everything
+    let (_, body) = get(&app, "/api/promotions/list?q=zzzznope").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["total"], 0, "body: {body}");
+    assert_eq!(v["returned"], 0);
+    assert_eq!(v["has_more"], false);
+}
+
 // ── P2-5: reports — daily/depts/overview/movers/dept-weekly over sales_daily ─
 
 async fn seed_report_data(pool: &sqlx::SqlitePool) {
@@ -590,6 +641,26 @@ async fn reports_overview_and_depts() {
     assert!(v["stock"]["items"].as_i64().unwrap() >= 3, "body: {body}");
     // stockout: Banrock qty 0
     assert!(v["stock"]["stockout"].as_i64().unwrap() >= 1, "body: {body}");
+
+    // GP% basis. Revenue is stored GST-inclusive, cost is not, so GP has to be
+    // computed on the ex-GST figure — the same basis branch_ranking uses. The
+    // overview window is [today-6, today+1), i.e. 7 of the 10 seeded days:
+    // revenue 912.82/day, cost 604.00/day. Ex-GST that is 23.91%; on the
+    // inclusive basis the identical data reads 33.83%, which is the ~10-point
+    // defect this assertion locks out (it was live until 2027-01-01).
+    let rev = 7.0 * (10.0 * 59.99 + 5.0 * 52.99 + 3.0 * 15.99);
+    let cost = 7.0 * (10.0 * 40.0 + 5.0 * 36.0 + 3.0 * 8.0);
+    let expected_gp = (rev / 1.15 - cost) / (rev / 1.15) * 100.0;
+    let inclusive_gp = (rev - cost) / rev * 100.0;
+    let gp = v["gp_incl_scanback"].as_f64().unwrap();
+    assert!(
+        (gp - expected_gp).abs() < 0.02,
+        "GP% must be on the GST-exclusive basis: got {gp}, expected {expected_gp}"
+    );
+    assert!(
+        (gp - inclusive_gp).abs() > 5.0,
+        "the GST-inclusive basis must not creep back: {gp} vs {inclusive_gp}"
+    );
 
     // depts: 2 depts, Spirits has 2 products
     let (status, body) = get(&app, &format!("/api/reports/depts?from={from}&to={to}&branch=2")).await;
