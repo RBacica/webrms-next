@@ -6,6 +6,7 @@
 //   GET /api/reports/overview/movers     ?from&to&branch&limit
 //   GET /api/reports/overview/dept-movers ?from&to&branch
 //   GET /api/reports/overview/dept-weekly ?branch
+//   GET /api/reports/branch-ranking ?from&to[&compare_from&compare_to&branch]  (inclusive 'to')
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;

@@ -48,8 +48,9 @@ Modules and their endpoints (see `PARITY-VS-WEBRMS-2026-09-05.md` for the featur
 - **Payables** — invoices/returns (GRN incl. 'Z'), config (bulk, author-gated), paid, pay,
   export; BoS read-only.
 - **Promotions** — engine, list, items, effectiveness (Rules_Based RBP resolved locally).
-- **Reports** — overview (+movers/dept-movers/dept-weekly), daily, depts, stock valuation,
-  receipts (GRN↔AP), stocktakes. (Payment Mix + Hourly: open — need new rollups.)
+- **Reports** — overview (+movers/dept-movers/dept-weekly), **store ranking** (branch league
+  table: today / week / month / custom, with prior-window deltas), daily, depts, stock valuation,
+  receipts (GRN↔AP), stocktakes, payments, hourly.
 - **System** — mode, health (connector age / repl lag / fallback state), version,
   sync: now / status / outbox / up / snapshot (HMAC-signed gzip DB).
 

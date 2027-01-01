@@ -1,9 +1,12 @@
-/* Reports — old-WebRMS Reports view ported over the local DB.
-   Pages: Daily Sales · Dept & Product · Stock Valuation · Stocktake & Shrink ·
-   GRN ↔ AP · Promo Effectiveness. All read-only, date/branch aware. */
+// Sales / operations reports. "Store Ranking" is the branch league table
+// (today · week · month · custom); the rest are the ported WebRMS pages:
+// Daily Sales · Dept & Product · Stock Valuation · Stocktake & Shrink ·
+// GRN ↔ AP · Payment Mix · Hourly Curve · Promo Effectiveness.
+// All read-only, date/branch aware.
 "use strict";
 
 const REPORTS = [
+  { id: "ranking", label: "Store Ranking" },
   { id: "daily", label: "Daily Sales" },
   { id: "depts", label: "Dept & Product" },
   { id: "stock", label: "Stock Valuation" },
@@ -35,8 +38,11 @@ export async function render(el, { API, SERVER }) {
   <div id="rp-results" class="panel"><div class="placeholder"><h2>Choose a report</h2></div></div>`;
 
   const $ = (id) => el.querySelector(id.startsWith("#") ? id : "#" + id);
-  let current = "daily";
+  let current = "ranking";
   let lastData = null;
+  // Store-ranking state survives re-renders of #rp-results.
+  let rankPeriod = "week"; // today | week | month | custom
+  let rankSort = "gross";  // gross | txns | gp
 
   const branchQ = () => {
     const b = $("rp-branch")?.value;
@@ -73,6 +79,10 @@ export async function render(el, { API, SERVER }) {
     res.innerHTML = '<div class="placeholder"><h2>Loading…</h2></div>';
     try {
       switch (current) {
+        case "ranking": {
+          await runRanking(res);
+          break;
+        }
         case "daily": {
           const d = await API.get(`/api/reports/daily?from=${f}&to=${t}${branchQ()}`);
           lastData = { head: ["Date", "Txns", "Gross", "Cost", "Net"], rows: d.daily.map((r) => [r.date, r.txns, `$${r.gross_total}`, `$${r.cost}`, `$${r.net}`]) };
@@ -197,6 +207,94 @@ export async function render(el, { API, SERVER }) {
     } catch (e) { $("#rp-msg").className = "msg error"; $("#rp-msg").textContent = e.message; }
   }
 
+  // ── Store ranking — branch league table ────────────────────────────────────
+  // Windows are inclusive; the comparison window is sent explicitly so "Today"
+  // can compare against the same weekday last week (D7 in the plan).
+  const PERIODS = [["today", "Today"], ["week", "This Week"], ["month", "This Month"], ["custom", "Custom"]];
+
+  async function runRanking(res) {
+    const w = periodWindow(rankPeriod, new Date(), $("#rp-from").value, $("#rp-to").value);
+    if (rankPeriod !== "custom") {
+      $("#rp-from").value = w.from;
+      $("#rp-to").value = w.to;
+    }
+    const d = await API.get(
+      `/api/reports/branch-ranking?from=${w.from}&to=${w.to}&compare_from=${w.cf}&compare_to=${w.ct}`);
+    const rows = (d.branches || []).slice();
+    const key = rankSort === "txns" ? (r) => r.txns || 0
+      : rankSort === "gp" ? (r) => (r.gp_pct == null ? -999 : r.gp_pct)
+        : (r) => r.gross_total || 0;
+    rows.sort((x, y) => key(y) - key(x) || x.branch_id - y.branch_id);
+    const max = Math.max(1, ...rows.map((r) => r.gross_total || 0));
+    const best = rows.reduce((a, r) => (r.change_pct != null && (!a || r.change_pct > a.change_pct) ? r : a), null);
+
+    lastData = {
+      title: "branch-ranking",
+      head: ["Rank", "Branch", "Store", "Gross", "GpPct", "Txns", "AvgSale", "Units", "ChangePct", "LastSale"],
+      rows: rows.map((r, i) => [i + 1, r.branch_id, r.name, r.gross_total, r.gp_pct ?? "", r.txns ?? "", r.avg_sale ?? "", r.units, r.change_pct ?? "", r.last_sale_date ?? ""]),
+    };
+
+    const table = rows.length
+      ? tbl(["#", "Store", "Gross $", "GP%", "Sales", "Avg sale", "Units", "vs prev", "Last sale"],
+        rows.map((r, i) => {
+          const bar = Math.round((r.gross_total || 0) / max * 100);
+          const chg = r.change_pct == null
+            ? '<span class="muted">—</span>'
+            : `<span class="${r.change_pct >= 0 ? "ok" : "bad"}">${r.change_pct > 0 ? "+" : ""}${r.change_pct.toFixed(1)}%</span>`;
+          const stale = r.last_sale_date && w.to && r.last_sale_date < w.to;
+          const rankCell = i === 0 ? '<span class="badge hos">1</span>' : String(i + 1);
+          return `<tr>
+            <td class="num">${rankCell}</td>
+            <td>${esc(r.name)}<div class="muted">${esc(r.short_name || "")} · branch ${r.branch_id}</div></td>
+            <td class="num">${fmt$(r.gross_total)}<div style="background:var(--accent);height:3px;width:${bar}%;border-radius:2px;margin-top:3px"></div></td>
+            <td class="num">${r.gp_pct == null ? "—" : r.gp_pct.toFixed(1) + "%"}</td>
+            <td class="num">${r.txns == null ? '<span class="muted">—</span>' : r.txns}</td>
+            <td class="num">${r.avg_sale == null ? '<span class="muted">—</span>' : fmt$(r.avg_sale)}</td>
+            <td class="num">${r.units}</td>
+            <td class="num">${chg}</td>
+            <td class="num${stale ? " bad" : ""}">${r.last_sale_date ? longDate(r.last_sale_date) : "never"}</td>
+          </tr>`;
+        }).join(""))
+      : '<div class="placeholder"><h2>No sales in this window</h2><p class="muted">Try another period, or check the connector status in the status bar.</p></div>';
+
+    res.innerHTML = `
+      <div class="toolbar" style="border:none;padding:0 0 10px 0">
+        <div class="btn-group" id="rank-period">
+          ${PERIODS.map(([id, label]) => `<button data-period="${id}" class="${id === rankPeriod ? "active" : "secondary"}">${label}</button>`).join("")}
+        </div>
+        <span class="muted">${rangeLabel(w)}</span>
+        <span style="flex:1"></span>
+        <label class="muted">Rank by</label>
+        <select id="rank-sort">
+          <option value="gross"${rankSort === "gross" ? " selected" : ""}>Gross $</option>
+          <option value="txns"${rankSort === "txns" ? " selected" : ""}>Sales</option>
+          <option value="gp"${rankSort === "gp" ? " selected" : ""}>GP%</option>
+        </select>
+      </div>
+      <div class="stats-row">
+        <div class="stat"><span class="stat-val">${fmt$(d.total_gross)}</span><span class="stat-lbl">total gross</span></div>
+        <div class="stat"><span class="stat-val">${rows.length}</span><span class="stat-lbl">stores</span></div>
+        <div class="stat"><span class="stat-val">${best ? esc(best.short_name || best.name) : "—"}</span>
+          <span class="stat-lbl">best change${best && best.change_pct != null ? ` ${best.change_pct > 0 ? "+" : ""}${best.change_pct.toFixed(1)}%` : ""}</span></div>
+      </div>
+      ${SERVER.mode === "bos" ? '<div class="muted" style="padding:4px 2px">Branch install — only the stores this install holds data for are listed.</div>' : ""}
+      ${table}`;
+
+    for (const b of res.querySelectorAll("[data-period]")) {
+      b.onclick = () => { rankPeriod = b.dataset.period; run(); };
+    }
+    const sortSel = res.querySelector("#rank-sort");
+    if (sortSel) sortSel.onchange = () => { rankSort = sortSel.value; run(); };
+  }
+
+  function rangeLabel(w) {
+    const today = iso(new Date());
+    const span = w.from === w.to ? longDate(w.from) : `${longDate(w.from)} → ${longDate(w.to)}`;
+    const cmp = w.cf === w.ct ? longDate(w.cf) : `${longDate(w.cf)} → ${longDate(w.ct)}`;
+    const asOf = w.to === today ? ` · as of ${new Date().toTimeString().slice(0, 5)}` : "";
+    return `${span}${asOf} · ${w.note} (${cmp})`;
+  }
+
   for (const b of el.querySelectorAll("[data-rp]")) {
     b.onclick = () => {
       el.querySelectorAll("[data-rp]").forEach((x) => x.classList.toggle("active", x === b));
@@ -210,7 +308,13 @@ export async function render(el, { API, SERVER }) {
     const lines = [lastData.head.join(","), ...lastData.rows.map((r) => r.map((c) => String(c).replace(/,/g, " ")).join(","))];
     download("report.csv", lines.join("\n"));
   };
-  for (const id of ["rp-from", "rp-to"]) $(id).onchange = run;
+  for (const id of ["rp-from", "rp-to"]) {
+    $(id).onchange = () => {
+      // typing a range on the ranking tab means the user wants Custom
+      if (current === "ranking") rankPeriod = "custom";
+      run();
+    };
+  }
   $("rp-branch") && ($("rp-branch").onchange = run);
   $("rp-dept-filter") && ($("rp-dept-filter").onchange = run);
 
@@ -224,7 +328,71 @@ function branchOpts(server) {
   if (server.branch) return `<option>${server.branch}</option>`;
   return `<option value="ALL">All branches</option><option value="">—</option>`;
 }
-function iso(d) { return d.toISOString().slice(0, 10); }
+// Local calendar date (YYYY-MM-DD). toISOString() is UTC and would name
+// yesterday for any NZ evening, which breaks every date default in this view.
+export function iso(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function parseDate(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+function addDays(d, n) {
+  const d2 = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  d2.setDate(d2.getDate() + n);
+  return d2;
+}
+
+/// Resolve a ranking period to an inclusive [from, to] plus the comparison
+/// window. Pure (takes `now`), so `node --test` can pin the clock.
+/// Today → same weekday last week; Week → last week; Month → same day-span last
+/// month; Custom → the equal-length window immediately before the typed range
+/// (identical arithmetic to `db::previous_window` on the server).
+export function periodWindow(period, now = new Date(), customFrom, customTo) {
+  const t = iso(now);
+  if (period === "today") {
+    const lw = iso(addDays(now, -7));
+    return { from: t, to: t, cf: lw, ct: lw, note: "vs same day last week" };
+  }
+  if (period === "week") {
+    const dow = (now.getDay() + 6) % 7; // Mon = 0, matches the Rust overview()
+    const mon = addDays(now, -dow);
+    // like-for-like: Mon..today vs Mon..the same weekday last week. Comparing a
+    // partial week with a full one would print a fake drop every Monday.
+    return {
+      from: iso(mon), to: t,
+      cf: iso(addDays(mon, -7)), ct: iso(addDays(now, -7)),
+      note: "vs same days last week",
+    };
+  }
+  if (period === "month") {
+    const first = new Date(now.getFullYear(), now.getMonth(), 1);
+    const prevFirst = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevLastDay = new Date(now.getFullYear(), now.getMonth(), 0).getDate();
+    const prevEnd = new Date(prevFirst.getFullYear(), prevFirst.getMonth(), Math.min(now.getDate(), prevLastDay));
+    return {
+      from: iso(first), to: t,
+      cf: iso(prevFirst), ct: iso(prevEnd),
+      note: "vs same span last month",
+    };
+  }
+  const f = customFrom || t;
+  const tt = customTo || t;
+  const a = parseDate(f), b = parseDate(tt);
+  const len = Math.max(1, Math.round((b - a) / 86400000) + 1);
+  return {
+    from: f, to: tt,
+    cf: iso(addDays(a, -len)), ct: iso(addDays(a, -1)),
+    note: `vs previous ${len} day${len === 1 ? "" : "s"}`,
+  };
+}
+function fmtDay(d) {
+  return d.getDate() + " " + d.toLocaleString(undefined, { month: "short" });
+}
+function longDate(s) {
+  return fmtDay(parseDate(s));
+}
 function download(name, text) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
