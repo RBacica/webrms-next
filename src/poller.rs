@@ -11,6 +11,17 @@ use crate::connector::Connector;
 use crate::ingest;
 use crate::state::{PollStatus, SharedState};
 
+/// How far back the poll's trailing sales re-pull reaches, in days.
+///
+/// It bounds two things at once: how late a ticket can be posted and still be
+/// picked up, and how far back a back-dated ticket can be double-counted. A ticket
+/// back-dated beyond this window is added by the incremental pull but lies outside
+/// the window that would replace it, so it counts twice — rare (it needs a ticket
+/// entered now but dated over a week ago) and fixable with
+/// `webrms-next repull --from <date> --to <date>`. Widening it costs a few seconds
+/// per tick, so the trade-off is stated rather than left implicit.
+const TRAILING_SALES_DAYS: i64 = 9;
+
 pub struct Poller {
     state: SharedState,
     conn: Mutex<Box<dyn PollConn>>,
@@ -108,6 +119,30 @@ impl Poller {
         section!("stock", ingest::ingest_stock(&pool, c, src).await);
         section!("sales", ingest::ingest_sales(&pool, c, src).await);
         section!("sales_ext", ingest::ingest_sales_ext(&pool, c, src, false).await);
+
+        // Trailing re-pull: recent days come from TransLines, not ItemMovement.
+        //
+        // Two things this fixes at once, and neither is fixable by a cursor:
+        //  * the ~1.9% of sale lines ItemMovement has no row for (December 2026:
+        //    2,288 lines, 57,820.58), which the incremental pull silently drops;
+        //  * any double-count where the incremental pull re-adds tickets a repair
+        //    already covered — the high-water mark only moves forward, so a repair
+        //    cannot advance it out of the way.
+        //
+        // It is also self-healing: a late-posted or edited ticket lands on the next
+        // tick, and a pull-formula fix applies to the whole window automatically.
+        //
+        // `sales_daily` is an ADD aggregate, so the re-pull clears each day before
+        // re-adding it — which is why this runs *after* the incremental pull, not
+        // before: whatever the incremental pull just added within the window is
+        // replaced by the TransLines figures.
+        let day = chrono::Utc::now().date_naive();
+        let from = (day - chrono::Duration::days(TRAILING_SALES_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        // a day ahead, so the window is generous whichever way the clock is read
+        let to = (day + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        section!("sales_window", ingest::repull_sales_window(&pool, c, &from, &to).await);
         section!("basket", ingest::ingest_basket(&pool, c, src, false).await);
         section!("receipts", ingest::ingest_receipts(&pool, c, src).await);
 
