@@ -191,7 +191,7 @@ export async function render(el, { API, SERVER }) {
   function askDestination(rows) {
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
-      overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:100";
+      overlay.style.cssText = "position:fixed;inset:0;background:var(--scrim);display:flex;align-items:center;justify-content:center;z-index:100";
       overlay.innerHTML = `
         <div class="panel" style="min-width:380px">
           <h3>Export ${rows.length} rows</h3>

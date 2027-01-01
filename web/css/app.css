@@ -1,26 +1,7 @@
-/* WebRMS light-grey theme. */
-:root {
-  --bg: #e2e4e9;
-  --bg-panel: #ffffff;
-  --bg-input: #d9dce1;
-  --border: #d3d7de;
-  --text: #1f2430;
-  --text-dim: #5d6675;
-  --accent: #2f6fd6;
-  --accent-dim: #d9e4f7;
-  --green: #187a3f;
-  --red: #d23b3b;
-  --amber: #96650d;
-  --purple: #7a4fc0;
-  --accent-soft: rgba(47,111,214,0.08);
-  --shadow: 0 1px 3px rgba(0,0,0,0.08);
-  --stripe: #daddE3;
-  --bg-field: #e6ecf7;
-  --topbar: #383d45;
-  --topbar-border: #2b2f36;
-  --topbar-text: #e8eaee;
-  --topbar-dim: #aab0ba;
-}
+/* WebRMS-Next — components. All colour, spacing and type values come from
+   css/tokens.css (three themes); nothing here may hardcode a colour, except the
+   .print-overlay block further down, which is a paper surface and stays
+   black-on-white in every theme. scripts/check-theme.py enforces that. */
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -57,11 +38,11 @@ body {
   font-size: 13px;
   cursor: pointer;
 }
-#nav button:hover { color: #fff; background: rgba(255,255,255,0.08); }
-#nav button.active { color: #fff; background: rgba(255,255,255,0.14); border-color: var(--accent); font-weight:600; }
+#nav button:hover { color: var(--topbar-fg-strong); background: var(--topbar-hover); }
+#nav button.active { color: var(--topbar-fg-strong); background: var(--topbar-hover-strong); border-color: var(--accent); font-weight:600; }
 
 .badge {
-  background: rgba(255,255,255,0.08);
+  background: var(--topbar-hover);
   border: 1px solid var(--topbar-border);
   border-radius: 20px;
   padding: 4px 12px;
@@ -70,10 +51,36 @@ body {
   white-space: nowrap;
   color: var(--topbar-text);
 }
-.badge.hos { color: #7fd7a0; border-color: var(--green); }
-.badge.bos { color: #e8bd7a; border-color: var(--amber); }
+.badge.hos { color: var(--topbar-ok); border-color: var(--topbar-ok); }
+.badge.bos { color: var(--topbar-warn); border-color: var(--topbar-warn); }
 .badge.unknown { color: var(--topbar-dim); }
-.badge.remote { color: #c9a5f0; border-color: var(--purple); }
+.badge.remote { color: var(--topbar-purple); border-color: var(--topbar-purple); }
+
+/* ── theme toggle (segmented control in the top bar) ─────── */
+.theme-toggle {
+  display: inline-flex;
+  border: 1px solid var(--topbar-border);
+  border-radius: var(--r-2);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.theme-toggle button {
+  background: transparent;
+  color: var(--topbar-dim);
+  border: 0;
+  border-radius: 0;
+  padding: 5px 10px;
+  font-size: var(--fs-sm);
+  line-height: 1.2;
+  cursor: pointer;
+}
+.theme-toggle button + button { border-left: 1px solid var(--topbar-border); }
+.theme-toggle button:hover { color: var(--topbar-fg-strong); background: var(--topbar-hover); }
+.theme-toggle button.active {
+  background: var(--topbar-hover-strong);
+  color: var(--topbar-fg-strong);
+  font-weight: 600;
+}
 
 /* ── main ────────────────────────────────────────────────── */
 #view { flex: 1; padding: 18px; overflow-y: auto; }
@@ -141,10 +148,10 @@ details:not([open]) > .od-override-summary::after { content: " ▼"; font-size: 
 #od-override { margin-bottom: 8px; }
 #od-override[open] .od-override-summary { margin-bottom: 6px; }
 
-input.od-qty-over { border-color: #e05c5c; background: rgba(224,92,92,0.18); }
-input.od-qty-warn  { border-color: #e8a33d; background: rgba(232,163,61,0.16); }
-input.od-qty-over:focus { border-color: #e05c5c; }
-input.od-qty-warn:focus  { border-color: #e8a33d; }
+input.od-qty-over { border-color: var(--err-line); background: var(--err-fill); }
+input.od-qty-warn  { border-color: var(--warn-line); background: var(--warn-fill); }
+input.od-qty-over:focus { border-color: var(--err-line); }
+input.od-qty-warn:focus  { border-color: var(--warn-line); }
 
 /* Edited unit-cost highlighting: blue = lowered, orange = raised. */
 input.od-cost-lower, span.od-cost-val.od-cost-lower { color: var(--accent); font-weight:600; }
@@ -159,7 +166,7 @@ button {
   font-size: 13px;
   cursor: pointer;
 }
-button:hover { background: var(--accent); color:#fff; }
+button:hover { background: var(--accent); color: var(--accent-fg); }
 button.secondary { background: var(--bg-input); border-color: var(--border); color: var(--text); }
 button.secondary:hover { border-color: var(--text-dim); }
 
@@ -198,7 +205,7 @@ button.secondary:hover { border-color: var(--text-dim); }
   position: absolute; z-index: 50; top: calc(100% + 4px); left: 0;
   background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px;
   min-width: 320px; max-height: 320px; overflow-y: auto;
-  box-shadow: 0 4px 14px rgba(0,0,0,.35);
+  box-shadow: var(--shadow-lg);
 }
 .sup-dd-item {
   display: flex; align-items: center; gap: 8px;
@@ -315,7 +322,7 @@ th.sortable.sort-asc, th.sortable.sort-desc { color: var(--text); }
 /* ── count input highlight ──────────────────────────────── */
 input.st-highlight {
   border-color: var(--red) !important;
-  box-shadow: 0 0 0 1px rgba(224, 92, 92, 0.3);
+  box-shadow: 0 0 0 1px var(--err-ring);
 }
 tr.has-variance input.st-count {
   border-color: var(--amber);
@@ -325,11 +332,11 @@ tr.has-variance input.st-count {
 /* Parent = bright highlight anchor; children inherit the same purple
    hue dimmer, so the whole family reads as one highlighted block. */
 tr.parent-row td {
-  background: rgba(122, 79, 192, 0.08);
+  background: var(--purple-fill);
   font-weight: 600;
 }
 tr.child-row td {
-  background: rgba(122, 79, 192, 0.03);
+  background: var(--purple-fill-weak);
   font-size: 0.82rem;
   padding: 6px 12px;
 }
@@ -344,11 +351,11 @@ tr.parent-row + tr.child-row td {
   border-top: none;
 }
 tr.child-row:last-of-type td {
-  border-bottom: 1px solid rgba(122, 79, 192, 0.25);
+  border-bottom: 1px solid var(--purple-line);
 }
 
 /* ── payables: paid rows + group headers + print overlay ─── */
-tr.paid-row { opacity: 0.45; background: rgba(63, 178, 106, 0.06); }
+tr.paid-row { opacity: 0.45; background: var(--ok-fill); }
 tr.paid-row td { color: var(--green); }
 
 tr.group-header td {

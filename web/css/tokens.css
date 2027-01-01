@@ -1,0 +1,218 @@
+/* WebRMS-Next — design tokens.
+ *
+ * Single source of colour and scale for the whole UI. Three themes:
+ *   light (default) · dim (low-glare mid slate) · dark (near-black)
+ *
+ * Resolution is done in JS before first paint (see the inline bootstrap in
+ * index.html): localStorage["webrms-theme"] wins, else the OS preference,
+ * else "light". The attribute lands on <html>, so the selectors below are
+ * :root[data-theme="…"]. No colour may be written outside this file, with one
+ * exception: the .print-overlay block in app.css is a paper surface and stays
+ * black-on-white in every theme.
+ */
+
+/* ── scale + typography (theme-independent) ─────────────────────────── */
+:root {
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+
+  --r-1: 4px;
+  --r-2: 6px;
+  --r-3: 10px;
+  --r-pill: 999px;
+
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 17px;
+  --fs-display: 22px;
+
+  --font-sans: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --dur-fast: 90ms;
+  --dur: 160ms;
+
+  /* Top-bar badge foregrounds. The top bar is dark in every theme, so these must
+     NOT follow the per-theme status colours (--green is dark in the light theme
+     and would fail on a dark bar). Verified against --topbar in check-theme.py. */
+  --topbar-ok: #7fd7a0;
+  --topbar-warn: #e8bd7a;
+  --topbar-info: #9db8f5;
+  --topbar-purple: #c9a5f0;
+}
+
+/* ── light (default) ────────────────────────────────────────────────── */
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f4f6f8;
+  --bg-panel: #ffffff;
+  --bg-elev: #ffffff;
+  --bg-input: #eef1f5;
+  --bg-field: #f7f9fb;
+  --stripe: #f7f9fb;
+
+  --border: #dfe3e9;
+  --border-strong: #8b95a1;   /* 3:1 control boundary on --bg-panel */
+
+  --text: #16191f;
+  --text-dim: #5b6472;
+  --text-inverse: #ffffff;
+
+  --accent: #1f5fd0;
+  --accent-dim: #dbe7fd;
+  --accent-soft: rgba(31, 95, 208, 0.07);
+  --accent-fg: #ffffff;
+
+  --green: #14722f;
+  --red: #c62828;
+  --amber: #8a5606;
+  --purple: #6d28d9;
+
+  /* status fills (badges, tags, tinted rows) */
+  --ok-fill: rgba(20, 114, 47, 0.10);
+  --warn-fill: rgba(232, 163, 61, 0.16);
+  --err-fill: rgba(224, 92, 92, 0.18);
+  --info-fill: rgba(31, 95, 208, 0.10);
+  --purple-fill: rgba(109, 40, 217, 0.08);
+  --purple-fill-weak: rgba(109, 40, 217, 0.03);
+
+  --err-line: #c0392b;
+  --err-ring: rgba(192, 57, 43, 0.30);
+  --warn-line: #b8791f;
+  --purple-line: rgba(109, 40, 217, 0.25);
+
+  --hover: rgba(31, 95, 208, 0.07);
+  --focus: #1f5fd0;
+
+  --topbar: #2b3138;
+  --topbar-border: #1f242a;
+  --topbar-text: #e9ecf1;
+  --topbar-dim: #a9b1bd;
+  --topbar-hover: rgba(255, 255, 255, 0.08);
+  --topbar-hover-strong: rgba(255, 255, 255, 0.14);
+  --topbar-fg-strong: #ffffff;
+
+  --scrim: rgba(16, 24, 40, 0.55);
+  --shadow: 0 1px 3px rgba(16, 24, 40, 0.08);
+  --shadow-lg: 0 8px 24px rgba(16, 24, 40, 0.16);
+}
+
+/* ── dim (low-glare mid slate) ──────────────────────────────────────── */
+:root[data-theme="dim"] {
+  color-scheme: dark;
+
+  --bg: #23272e;
+  --bg-panel: #2b3038;
+  --bg-elev: #313742;
+  --bg-input: #333941;
+  --bg-field: #2a2f37;
+  --stripe: #272c34;
+
+  --border: #3c434d;
+  --border-strong: #7b8492;   /* 3:1 control boundary on --bg-panel */
+
+  --text: #e3e7ec;
+  --text-dim: #a2abb8;
+  --text-inverse: #171a1f;
+
+  --accent: #7fb0ff;
+  --accent-dim: #26395a;
+  --accent-soft: rgba(127, 176, 255, 0.10);
+  --accent-fg: #10151c;
+
+  --green: #64d18c;
+  --red: #f78a8a;
+  --amber: #e5bb5c;
+  --purple: #bb99f7;
+
+  --ok-fill: rgba(100, 209, 140, 0.14);
+  --warn-fill: rgba(229, 187, 92, 0.16);
+  --err-fill: rgba(247, 138, 138, 0.16);
+  --info-fill: rgba(127, 176, 255, 0.14);
+  --purple-fill: rgba(187, 153, 247, 0.12);
+  --purple-fill-weak: rgba(187, 153, 247, 0.05);
+
+  --err-line: #f78a8a;
+  --err-ring: rgba(247, 138, 138, 0.35);
+  --warn-line: #e5bb5c;
+  --purple-line: rgba(187, 153, 247, 0.30);
+
+  --hover: rgba(127, 176, 255, 0.10);
+  --focus: #7fb0ff;
+
+  --topbar: #1b1f25;
+  --topbar-border: #12161b;
+  --topbar-text: #e6e9ee;
+  --topbar-dim: #99a1ac;
+  --topbar-hover: rgba(255, 255, 255, 0.07);
+  --topbar-hover-strong: rgba(255, 255, 255, 0.13);
+  --topbar-fg-strong: #ffffff;
+
+  --scrim: rgba(0, 0, 0, 0.60);
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+/* ── dark (near-black) ──────────────────────────────────────────────── */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0e1116;
+  --bg-panel: #151a21;
+  --bg-elev: #1b212a;
+  --bg-input: #1d232c;
+  --bg-field: #171c23;
+  --stripe: #12171d;
+
+  --border: #262e38;
+  --border-strong: #646d7a;   /* 3:1 control boundary on --bg-panel */
+
+  --text: #e8ecf1;
+  --text-dim: #9ba5b3;
+  --text-inverse: #0e1116;
+
+  --accent: #86aefc;
+  --accent-dim: #22334f;
+  --accent-soft: rgba(134, 174, 252, 0.10);
+  --accent-fg: #0b0f14;
+
+  --green: #6ee7a0;
+  --red: #fca5a5;
+  --amber: #fcd34d;
+  --purple: #d0a2ff;
+
+  --ok-fill: rgba(110, 231, 160, 0.14);
+  --warn-fill: rgba(252, 211, 77, 0.15);
+  --err-fill: rgba(252, 165, 165, 0.15);
+  --info-fill: rgba(134, 174, 252, 0.14);
+  --purple-fill: rgba(208, 162, 255, 0.12);
+  --purple-fill-weak: rgba(208, 162, 255, 0.05);
+
+  --err-line: #fca5a5;
+  --err-ring: rgba(252, 165, 165, 0.35);
+  --warn-line: #fcd34d;
+  --purple-line: rgba(208, 162, 255, 0.30);
+
+  --hover: rgba(134, 174, 252, 0.10);
+  --focus: #86aefc;
+
+  --topbar: #0b0e12;
+  --topbar-border: #05070a;
+  --topbar-text: #e8ecf1;
+  --topbar-dim: #8d97a5;
+  --topbar-hover: rgba(255, 255, 255, 0.06);
+  --topbar-hover-strong: rgba(255, 255, 255, 0.12);
+  --topbar-fg-strong: #ffffff;
+
+  --scrim: rgba(0, 0, 0, 0.70);
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 10px 30px rgba(0, 0, 0, 0.65);
+}

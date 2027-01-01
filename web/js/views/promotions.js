@@ -47,7 +47,7 @@ export async function render(el, { API, SERVER }) {
     }
     if (existing && existing.classList.contains("pm-items-row")) existing.remove();
     row.insertAdjacentHTML("afterend", `<tr class="pm-items-row" data-id="${esc(id)}">
-      <td colspan="5" style="padding:0;background:rgba(139,147,161,0.05)">
+      <td colspan="5" style="padding:0;background:var(--bg-input)">
         <div class="pm-items" data-id="${esc(id)}" style="padding:8px 14px 8px 38px;font-size:12px"><span class="muted">Loading items…</span></div>
       </td></tr>`);
     btn.textContent = "▾";

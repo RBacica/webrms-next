@@ -28,7 +28,7 @@ let SERVER = { mode: "standalone", branch: null, author: false };
 let currentView = "overview";
 // Bump APP_VER on every web/ deploy — it versions the dynamic view imports so
 // a browser can never run a stale cached view module against new HTML.
-const APP_VER = 11;
+const APP_VER = 12;
 
 async function loadMeta() {
   try {
@@ -110,13 +110,21 @@ async function route() {
     const mod = await import(`./views/${v}.js?v=${APP_VER}`);
     await mod.render(el, { API, SERVER });
   } catch (e) {
-    el.innerHTML = `<div class="placeholder"><h2>View error</h2><p class="bad">${e.message}</p><pre style="text-align:left;font-size:11px;color:#c55">${e.stack || ""}</pre></div>`;
+    el.innerHTML = `<div class="placeholder"><h2>View error</h2><p class="bad">${e.message}</p><pre style="text-align:left;font-size:11px;color:var(--red)">${e.stack || ""}</pre></div>`;
   }
   refreshSyncStatus();
 }
 
 window.addEventListener("hashchange", route);
 (async function boot() {
+  // Theme first: the inline bootstrap in index.html has already set the
+  // attribute, so this only wires the control (and keeps it in sync).
+  try {
+    const theme = await import(`./theme.js?v=${APP_VER}`);
+    theme.mount(document.getElementById("theme-toggle"));
+  } catch (e) {
+    /* a theme failure must never stop the app from loading */
+  }
   await loadMeta();
   route();
 })();

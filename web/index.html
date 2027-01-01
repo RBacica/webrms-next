@@ -4,13 +4,29 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>WebRMS-Next</title>
-<link rel="stylesheet" href="css/app.css?v=1">
+<script>
+  /* Resolve the theme before anything paints: stored choice, else the OS
+     preference, else light. Deliberately inline and tiny — a separate file
+     would be a second round trip and could flash the wrong theme. */
+  (function () {
+    var t;
+    try { t = localStorage.getItem("webrms-theme"); } catch (e) { /* storage off */ }
+    if (t !== "light" && t !== "dim" && t !== "dark") {
+      t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)
+        ? "dark" : "light";
+    }
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+</script>
+<link rel="stylesheet" href="css/tokens.css?v=1">
+<link rel="stylesheet" href="css/app.css?v=2">
 <link rel="icon" href="favicon.ico">
 </head>
 <body>
 <header id="topbar">
   <div class="brand">WebRMS-Next <span class="sub">local DB · connector</span></div>
   <nav id="nav"></nav>
+  <div id="theme-toggle" class="theme-toggle" role="group" aria-label="Colour theme"></div>
   <div id="mode-badge" class="badge">…</div>
 </header>
 
@@ -27,6 +43,6 @@
   <span id="branch-info">…</span>
 </footer>
 
-<script src="js/app.js?v=11"></script>
+<script src="js/app.js?v=12"></script>
 </body>
 </html>

@@ -249,6 +249,8 @@ export async function render(el, { API, SERVER }) {
   };
 }
 
+// print-surface:start — written into a new window and sent to a printer, so it
+// stays black-on-white in every theme. Excluded from scripts/check-theme.py.
 function printConfirmation(o) {
   if (!o || !o.lines || !o.lines.length) return;
   const asOf = new Date().toLocaleString();
@@ -306,6 +308,7 @@ function printSheet(sheet) {
   </body></html>`);
   w.document.close();
 }
+// print-surface:end
 function esc(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
 function fmt$(v) { return "$" + (v || 0).toLocaleString(undefined, { maximumFractionDigits: 2 }); }
 function download(name, content, type) {
