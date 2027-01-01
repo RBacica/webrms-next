@@ -36,18 +36,23 @@ export async function costBasis(API) {
   }
 }
 
-const fmt$ = (n) => "$" + (n || 0).toLocaleString("en-NZ", { maximumFractionDigits: 0 });
-
 /**
  * A one-line HTML summary of the cost basis. Returns "" when the basis cannot be
  * read, so callers can interpolate it unconditionally.
+ *
+ * Deliberately quotes no dollar total. The coverage figure is a slightly
+ * different population from the report beside it — `item_cost` covers items with
+ * positive stock rows, while the stock report also carries the 17 items whose net
+ * on-hand is negative (≈$8.5k) — and two totals that disagree by an unexplained
+ * margin is the exact confusion this line exists to prevent. The share is the
+ * point; the valuation is already on screen.
  */
 export async function costBasisLine(API) {
   const b = await costBasis(API);
   if (!b) return "";
   return (
     `<div class="cost-basis">Cost basis: receipted layers ` +
-    `<b>${b.receipted_pct.toFixed(1)}%</b> of ${fmt$(b.total_value)} stock value` +
+    `<b>${b.receipted_pct.toFixed(1)}%</b> of stock value` +
     ` · POS master fallback ${b.master_pct.toFixed(1)}%` +
     ` (${b.unreceipted_items} items with no usable receipt layer)</div>`
   );

@@ -11,6 +11,8 @@
    previous day during NZ mornings. */
 "use strict";
 
+import { costBasis } from "../cost-basis.js";
+
 export async function render(el, { API, SERVER }) {
   // Branch focus. A group install (HoS / remote-hos) gets a picker over every
   // branch; a branch install only holds its own data, so it shows a plain label.
@@ -35,7 +37,10 @@ export async function render(el, { API, SERVER }) {
     const lwsdLabel = dayLabel(lwsd);
 
     const ov = await API.get("/api/reports/overview" + branchQ());
-    el.innerHTML = overviewHtml(ov, { branches, branch, lwsdLabel, SERVER });
+    // Stock value and GP below are derived from our receipted cost; say so, with
+    // the share, rather than letting the basis be invisible on the landing page.
+    const basis = await costBasis(API);
+    el.innerHTML = overviewHtml(ov, { branches, branch, lwsdLabel, SERVER, basis });
 
     const picker = el.querySelector("#ov-branch");
     if (picker) {
@@ -92,6 +97,10 @@ function overviewHtml(ov, ctx) {
   const b = ov.basket || {};
   const vt = ov.voids_today || {};
   const lwsdLabel = (ctx && ctx.lwsdLabel) || "last week";
+  // Our cost basis for the stock line below; null if /api/cost/coverage is
+  // unavailable, in which case the line renders unlabelled rather than breaking
+  // the page (this function is sync and cannot await it itself).
+  const basis = (ctx && ctx.basis) || null;
 
   // Line 1 — today
   const dailyLine = `<div class="ov-line">
@@ -110,7 +119,7 @@ function overviewHtml(ov, ctx) {
   // Line 3 — the rest
   const statsLine = `<div class="ov-line">
     <span class="ov-seg muted">${fmt$(s.today ?? 0)} gross · <b>Voids</b> ${vt.count ?? 0} (${fmt$(vt.value ?? 0)})</span>
-    <span class="ov-seg"><b>Stock</b> ${fmt$(st.retail_value ?? 0)} retail / GP ${fmt$(st.gp_value ?? 0)}</span>
+    <span class="ov-seg" title="${basis ? `Stock value and GP use our receipt-derived cost: ${basis.receipted_pct.toFixed(1)}% of stock value rests on receipted layers, ${basis.master_pct.toFixed(1)}% on the POS master fallback (${basis.unreceipted_items} items with no usable receipt layer).` : ""}"><b>Stock</b> ${fmt$(st.retail_value ?? 0)} retail / GP ${fmt$(st.gp_value ?? 0)}${basis ? `<span class="muted"> · receipted ${basis.receipted_pct.toFixed(0)}%</span>` : ""}</span>
     <span class="ov-seg"><b>Avg basket</b> ${fmt$(b.week7_avg ?? 0)} (7d) · ${(b.items_per_basket ?? 0).toFixed(1)} items/basket</span>
     <span class="ov-seg"><b class="${(st.stockout ?? 0) > 0 ? "bad" : "ok"}">${st.stockout ?? 0} stock-outs</b> · ${st.low_stock ?? 0} low</span>
     <span class="ov-seg">GP incl scanback: <b>${(ov.gp_incl_scanback ?? 0).toFixed(1)}%</b></span>
