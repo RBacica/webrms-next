@@ -275,7 +275,9 @@ export async function render(el, { API, SERVER }) {
             ? '<span class="muted">—</span>'
             : `<span class="${r.change_pct >= 0 ? "ok" : "bad"}">${r.change_pct > 0 ? "+" : ""}${r.change_pct.toFixed(1)}%</span>`;
           const stale = r.last_sale_date && w.to && r.last_sale_date < w.to;
-          const rankCell = i === 0 ? '<span class="badge hos">1</span>' : String(i + 1);
+          // One box for every row so the column lines up; the top three get a ring
+          // (1st green, 2nd/3rd blue). The placing is the number, not the colour.
+          const rankCell = `<span class="rank-num${i < 3 ? ` rank-${i + 1}` : ""}">${i + 1}</span>`;
           return `<tr>
             <td class="num">${rankCell}</td>
             <td>${esc(r.name)}<div class="muted">${esc(r.short_name || "")} · branch ${r.branch_id}</div></td>

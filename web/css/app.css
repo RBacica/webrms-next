@@ -243,6 +243,34 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 .badge.unknown { color: var(--topbar-dim); }
 .badge.remote { color: var(--topbar-purple); border-color: var(--topbar-purple); }
 
+/* Store Ranking's "#" column.
+   Every row gets the same 26px box, so the column reads as a column whether the row
+   holds a medal or a plain number. The top three carry a ring whose colour says the
+   placing — 1st green, 2nd and 3rd blue. The number sits inside the ring on purpose:
+   colour is emphasis here, never the message, so the placing is still there for
+   anyone who cannot separate the two hues. */
+.rank-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.rank-num.rank-1 {
+  color: var(--green);
+  border: 1.5px solid var(--green);
+  font-weight: 600;
+}
+.rank-num.rank-2,
+.rank-num.rank-3 {
+  color: var(--accent);
+  border: 1.5px solid var(--accent);
+  font-weight: 600;
+}
+
 /* theme toggle (segmented control in the top bar) */
 .theme-toggle {
   display: inline-flex;
