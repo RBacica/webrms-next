@@ -243,6 +243,14 @@ const REPULL_BATCH: i64 = 100_000;
 /// Days per top-level chunk.
 const REPULL_CHUNK_DAYS: i64 = 7;
 
+/// How far back a fresh seed carries sales.
+///
+/// The tills' own history is short (AKPOS holds ~10 months in total), so a year and
+/// a bit covers it with room to spare, and the window is chunked by week so the
+/// empty leading weeks cost one cheap query each. Anything older is a deliberate
+/// act: `webrms-next repull --from <date>`.
+const SEED_HISTORY_DAYS: i64 = 400;
+
 /// `repull_sales_window` with an explicit cap, so tests can force the split path
 /// with a handful of rows instead of a hundred thousand.
 pub async fn repull_with_cap<C: Connector + ?Sized>(
@@ -273,9 +281,12 @@ pub async fn repull_with_cap<C: Connector + ?Sized>(
         let fs = f.format("%Y-%m-%d").to_string();
         let ts = t.format("%Y-%m-%d").to_string();
 
-        let batch = conn.pull_sales_window(&fs, &ts, cap).await?;
-        let n = batch.rows.len();
-        if n as i64 >= cap {
+        // Pull the whole chunk before touching a row. Lines are the volume, so a
+        // full response on either means the range is too big to trust.
+        let lines = conn.pull_ticket_lines(&fs, &ts, cap).await?;
+        let n = lines.rows.len();
+        let tickets = conn.pull_tickets(&fs, &ts, cap).await?;
+        if n as i64 >= cap || tickets.rows.len() as i64 >= cap {
             // A full response: the range may hold more lines than we asked for, so
             // this pull cannot be trusted as complete. Split it and retry — paging
             // instead means a keyset over a long range, whose plan does not return.
@@ -291,24 +302,174 @@ pub async fn repull_with_cap<C: Connector + ?Sized>(
             continue;
         }
 
-        // Complete in hand: clear and re-add in ONE transaction, so the range is
-        // either fully replaced or left exactly as it was.
+        // Complete in hand: replace in ONE transaction, so the range is either
+        // fully replaced or left exactly as it was.
         let mut tx = pool.begin().await?;
         let cleared =
-            sqlx::query("DELETE FROM sales_daily WHERE sale_date >= ?1 AND sale_date <= ?2")
+            sqlx::query("DELETE FROM sales_lines WHERE sale_date >= ?1 AND sale_date <= ?2")
                 .bind(&fs)
                 .bind(&ts)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-        for s in &batch.rows {
-            apply_sale(&mut tx, s).await?;
+        // tickets are keyed by the timestamp, lines by the local date the source
+        // reports for them; both come from the same value, so the windows agree
+        sqlx::query(
+            "DELETE FROM sales_tickets WHERE logged >= ?1 AND logged < DATE(?2, '+1 day')",
+        )
+        .bind(&fs)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+        for t in &tickets.rows {
+            insert_ticket(&mut tx, t).await?;
         }
+        for l in &lines.rows {
+            insert_line(&mut tx, l).await?;
+        }
+        derive_sales_daily(&mut tx, &fs, &ts).await?;
         tx.commit().await?;
-        tracing::info!("repull: {fs}..{ts}: cleared {cleared}, re-pulled {n} lines");
+        tracing::info!(
+            "repull: {fs}..{ts}: replaced {cleared} lines with {} lines / {} tickets",
+            n,
+            tickets.rows.len()
+        );
         total += n as u64;
     }
+
+    // Price what was sold at our basis as it stood on the day of the sale. Cheap
+    // next to the pull, and it is what makes the lines worth carrying: a restatement
+    // with no "today's cost applied to old sales" caveat.
+    let priced = crate::cost::replay_line_costs(pool, from, to).await?;
+    tracing::info!("repull: priced {priced} sale lines at our own cost basis");
     Ok(total)
+}
+
+/// Store one ticket. Idempotent: the re-pull clears its window first, but the
+/// incremental path (and any future re-run) must never double a row.
+async fn insert_ticket(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    t: &crate::connector::LiveTicket,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO sales_tickets (branch_id, trans_no, station, logged, logged_utc, trans_type, \
+                trans_status, the_user, salesperson, customer, receipt_no, lines_no, \
+                total_before_tax, total_after_tax, rounding, scan_time, pay_time, shift_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
+         ON CONFLICT(branch_id, trans_no, station) DO UPDATE SET \
+           logged = excluded.logged, logged_utc = excluded.logged_utc, \
+           trans_type = excluded.trans_type, trans_status = excluded.trans_status, \
+           the_user = excluded.the_user, salesperson = excluded.salesperson, \
+           customer = excluded.customer, receipt_no = excluded.receipt_no, \
+           lines_no = excluded.lines_no, total_before_tax = excluded.total_before_tax, \
+           total_after_tax = excluded.total_after_tax, rounding = excluded.rounding, \
+           scan_time = excluded.scan_time, pay_time = excluded.pay_time, shift_id = excluded.shift_id",
+    )
+    .bind(t.branch_id).bind(&t.trans_no).bind(t.station)
+    .bind(&t.logged).bind(&t.logged_utc).bind(&t.trans_type).bind(&t.trans_status)
+    .bind(&t.the_user).bind(&t.salesperson).bind(&t.customer).bind(&t.receipt_no)
+    .bind(t.lines_no).bind(t.total_before_tax).bind(t.total_after_tax).bind(t.rounding)
+    .bind(t.scan_time).bind(t.pay_time).bind(&t.shift_id)
+    .execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Store one sale line, exactly as the till recorded it.
+///
+/// `cost_till` is the POS's own figure and is never overwritten by ours; our basis
+/// is filled in beside it by `cost::replay_line_costs`.
+async fn insert_line(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    l: &crate::connector::LiveTicketLine,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO sales_lines (branch_id, trans_no, station, line, sale_date, upc, line_type, \
+                quantity, price, sub_before_tax, sub_after_tax, discount_id, tax_no, is_voided, \
+                reason, cost_till) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+         ON CONFLICT(branch_id, trans_no, station, line) DO UPDATE SET \
+           sale_date = excluded.sale_date, upc = excluded.upc, line_type = excluded.line_type, \
+           quantity = excluded.quantity, price = excluded.price, \
+           sub_before_tax = excluded.sub_before_tax, sub_after_tax = excluded.sub_after_tax, \
+           discount_id = excluded.discount_id, tax_no = excluded.tax_no, \
+           is_voided = excluded.is_voided, reason = excluded.reason, \
+           cost_till = excluded.cost_till",
+    )
+    .bind(l.branch_id).bind(&l.trans_no).bind(l.station).bind(l.line)
+    .bind(&l.sale_date).bind(&l.upc).bind(&l.line_type)
+    .bind(l.quantity).bind(l.price).bind(l.sub_before_tax).bind(l.sub_after_tax)
+    .bind(l.discount_id).bind(l.tax_no).bind(if l.is_voided { 1 } else { 0 })
+    .bind(&l.reason).bind(l.cost_till)
+    .execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Rebuild `sales_daily` for a window **from the lines we hold**.
+///
+/// The aggregate is derived, not pulled. That is the point of carrying the
+/// transactions: one source of truth, and the reporting rule below is visible here
+/// instead of being baked into a query on the POS.
+///
+/// Two deliberate carry-overs from the old direct pull, because changing either
+/// would move historical figures:
+///   * the rule is `trans_status = 'C'` — voided lines are NOT filtered out, which
+///     is what the previous pull did;
+///   * `promo_price` was previously "the unit price of the first line applied"
+///     (it was never accumulated, so it depended on pull order). It is now the
+///     day's average unit price — deterministic, and the only definition that does
+///     not depend on the order rows arrived in.
+async fn derive_sales_daily(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<()> {
+    // `sales_daily.upc` REFERENCES items(upc) and the tills sell codes the item
+    // master has no row for, so stand up the flagged placeholders first — the same
+    // rule as the incremental path, and for the same reason: a constraint must
+    // never cost us revenue.
+    sqlx::query(
+        "INSERT INTO items (upc, source, description, non_stock, is_active) \
+         SELECT DISTINCT l.upc, 'sales-only', '[sales-only] ' || l.upc, 1, 0 \
+         FROM sales_lines l \
+         JOIN sales_tickets t ON t.branch_id = l.branch_id AND t.trans_no = l.trans_no \
+                              AND t.station = l.station \
+         WHERE t.trans_status = 'C' AND l.sale_date >= ?1 AND l.sale_date <= ?2 \
+           AND NOT EXISTS (SELECT 1 FROM items WHERE upc = l.upc)",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("DELETE FROM sales_daily WHERE sale_date >= ?1 AND sale_date <= ?2")
+        .bind(from)
+        .bind(to)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, promo_units, \
+                normal_units, promo_price, cost_amount, line_margin) \
+         SELECT l.branch_id, l.upc, l.sale_date, \
+                SUM(l.quantity), \
+                SUM(l.price * l.quantity), \
+                SUM(CASE WHEN l.line_type = 'S' THEN l.quantity ELSE 0 END), \
+                SUM(CASE WHEN l.line_type = 'N' THEN l.quantity ELSE 0 END), \
+                CASE WHEN SUM(l.quantity) <> 0 \
+                     THEN SUM(l.price * l.quantity) / SUM(l.quantity) ELSE 0 END, \
+                SUM(l.cost_till * l.quantity), \
+                SUM(l.price * l.quantity) - SUM(l.cost_till * l.quantity) \
+         FROM sales_lines l \
+         JOIN sales_tickets t ON t.branch_id = l.branch_id AND t.trans_no = l.trans_no \
+                              AND t.station = l.station \
+         WHERE t.trans_status = 'C' AND l.sale_date >= ?1 AND l.sale_date <= ?2 \
+         GROUP BY l.branch_id, l.upc, l.sale_date",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 fn parse_day(s: &str) -> anyhow::Result<chrono::NaiveDate> {
@@ -681,7 +842,18 @@ pub async fn run_seed<C: Connector + ?Sized>(pool: &SqlitePool, conn: &C, source
     .execute(pool)
     .await?;
     let stock = ingest_stock(pool, conn, source).await?;
-    let sales = ingest_sales(pool, conn, source).await?;
+    // Sales are carried as transactions, not aggregated from `ItemMovement`: the
+    // seed is the same lines path the poll uses, so a fresh install and a running
+    // one hold the same thing, and the `ItemMovement` defects (missing lines, the
+    // fan-out on a repeated UPC) cannot enter through the seed.
+    let history_start = (chrono::Local::now().date_naive()
+        - chrono::Duration::days(SEED_HISTORY_DAYS))
+    .format("%Y-%m-%d")
+    .to_string();
+    let history_end = (chrono::Local::now().date_naive() + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let sales = repull_sales_window(pool, conn, &history_start, &history_end).await?;
     let receipts = ingest_receipts(pool, conn, source).await?;
     let ap = ingest_ap(pool, conn, source).await?;
     let promos = ingest_promos(pool, conn, source).await?;

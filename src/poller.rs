@@ -11,6 +11,44 @@ use crate::connector::Connector;
 use crate::ingest;
 use crate::state::{PollStatus, SharedState};
 
+/// The date the trailing sales window reached on a previous tick.
+///
+/// The window start is derived from this rather than from a fixed lookback: a
+/// repair or a late ticket then self-heals, and an outage is caught up on the next
+/// tick instead of leaving a hole exactly as wide as the outage.
+async fn sales_covered_through(
+    pool: &sqlx::SqlitePool,
+    source: &str,
+) -> Option<chrono::NaiveDate> {
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT last_key FROM high_watermarks WHERE source = ?1 AND table_name = 'sales_lines'",
+    )
+    .bind(source)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    key.and_then(|k| chrono::NaiveDate::parse_from_str(k.trim(), "%Y-%m-%d").ok())
+}
+
+async fn set_sales_covered_through(
+    pool: &sqlx::SqlitePool,
+    source: &str,
+    day: chrono::NaiveDate,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO high_watermarks (source, table_name, last_key, updated_at) \
+         VALUES (?1, 'sales_lines', ?2, datetime('now')) \
+         ON CONFLICT(source, table_name) DO UPDATE SET \
+           last_key = excluded.last_key, updated_at = excluded.updated_at",
+    )
+    .bind(source)
+    .bind(day.format("%Y-%m-%d").to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// How far back the poll's trailing sales re-pull reaches, in days.
 ///
 /// It bounds two things at once: how late a ticket can be posted and still be
@@ -117,32 +155,40 @@ impl Poller {
         }
         section!("items", ingest::ingest_items(&pool, c, src).await);
         section!("stock", ingest::ingest_stock(&pool, c, src).await);
-        section!("sales", ingest::ingest_sales(&pool, c, src).await);
         section!("sales_ext", ingest::ingest_sales_ext(&pool, c, src, false).await);
 
-        // Trailing re-pull: recent days come from TransLines, not ItemMovement.
+        // Sales come from TransLines, and the window is the *only* sales pull.
         //
-        // Two things this fixes at once, and neither is fixable by a cursor:
-        //  * the ~1.9% of sale lines ItemMovement has no row for (December 2026:
-        //    2,288 lines, 57,820.58), which the incremental pull silently drops;
-        //  * any double-count where the incremental pull re-adds tickets a repair
-        //    already covered — the high-water mark only moves forward, so a repair
-        //    cannot advance it out of the way.
+        // The old `ItemMovement`-driven incremental pull is gone. It had no row for
+        // ~1.9% of sale lines (December 2026: 2,288 lines, 57,820.58 — real lines
+        // with UPCs), and its join key omits `Line`, so a ticket selling the same UPC
+        // twice could fan out. Both defects disappear when the lines themselves are
+        // the thing being pulled, and a cursor is no longer what stands between us
+        // and a correct figure.
         //
-        // It is also self-healing: a late-posted or edited ticket lands on the next
-        // tick, and a pull-formula fix applies to the whole window automatically.
-        //
-        // `sales_daily` is an ADD aggregate, so the re-pull clears each day before
-        // re-adding it — which is why this runs *after* the incremental pull, not
-        // before: whatever the incremental pull just added within the window is
-        // replaced by the TransLines figures.
+        // The window starts from the last date we covered (minus the trailing
+        // margin), not from a fixed lookback, so a late-posted or edited ticket
+        // self-heals and an outage of any length is caught up on the next tick. On a
+        // fresh install the seed carries the history; here we fall back to the margin.
         let day = chrono::Utc::now().date_naive();
-        let from = (day - chrono::Duration::days(TRAILING_SALES_DAYS))
-            .format("%Y-%m-%d")
-            .to_string();
+        let margin = chrono::Duration::days(TRAILING_SALES_DAYS);
+        let from = match sales_covered_through(&pool, src).await {
+            Some(covered) => std::cmp::min(covered - margin, day - margin),
+            None => day - margin,
+        };
         // a day ahead, so the window is generous whichever way the clock is read
-        let to = (day + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let to = day + chrono::Duration::days(1);
+        let (from, to) = (
+            from.format("%Y-%m-%d").to_string(),
+            to.format("%Y-%m-%d").to_string(),
+        );
         section!("sales_window", ingest::repull_sales_window(&pool, c, &from, &to).await);
+        // only advance once the window is actually in: a failed pull must be retried
+        if !failures.iter().any(|f| f.starts_with("sales_window")) {
+            if let Err(e) = set_sales_covered_through(&pool, src, day + chrono::Duration::days(1)).await {
+                tracing::warn!("poll: could not record the sales window watermark: {e}");
+            }
+        }
         section!("basket", ingest::ingest_basket(&pool, c, src, false).await);
         section!("receipts", ingest::ingest_receipts(&pool, c, src).await);
 

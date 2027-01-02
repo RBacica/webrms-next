@@ -41,27 +41,35 @@ pub trait Connector: Send + Sync {
     /// Basket analytics for one branch (dept composition + size bands + voids),
     /// since = YYYY-MM-DD ('' = full history).
     async fn pull_basket(&self, branch_id: i32, since: &str) -> anyhow::Result<LiveBasket>;
+    /// DEPRECATED — the poll no longer calls this. It is the `ItemMovement`-driven
+    /// incremental pull, which has no row for ~1.9% of sale lines and whose join
+    /// key omits `Line` (so a ticket selling one UPC twice can fan out). Sales are
+    /// now carried as transactions by date window (`pull_tickets` /
+    /// `pull_ticket_lines`). Kept only until the dead path is deleted.
     async fn pull_sales(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveSaleLine>>;
-    /// Bounded re-pull of sale lines by business date, ignoring the incremental
-    /// high-water mark (which only moves forward, so rows ingested before a pull
-    /// fix keep their old figures forever).
+    /// Tickets (headers) for a date window, every status and type.
     ///
-    /// Driven by `TransLines`, not `ItemMovement`: the latter has no row for
-    /// ~1.9% of sale lines (December 2026: 2,288 lines, $57,820.58 — real lines
-    /// with UPCs), so an `ItemMovement`-driven re-pull cannot fully reconcile.
-    /// Returns at most `limit` lines with no ordering, and no cursor: a caller
-    /// that receives exactly `limit` rows must treat the range as too large to
-    /// trust and split it. Ordering by the natural key was tried first and is a
-    /// trap — a 4-column keyset over a ten-month range gets a plan that never
-    /// returns (measured: a week by date predicate answers in 0.75s, the same
-    /// volume through the keyset hung for minutes), while a plain date range uses
-    /// the `Logged` index and needs no sort at all.
-    async fn pull_sales_window(
+    /// The window is inclusive of `from` and `to` (both YYYY-MM-DD, local). No
+    /// ordering and no cursor: a caller receiving exactly `limit` rows must treat
+    /// the range as too large and split it — see `pull_sales_window` for why paging
+    /// this by key is a trap.
+    async fn pull_tickets(
         &self,
         from: &str,
         to: &str,
         limit: i64,
-    ) -> anyhow::Result<PullResult<LiveSaleLine>>;
+    ) -> anyhow::Result<PullResult<LiveTicket>>;
+    /// Sale lines for a date window, every status and type, driven by `TransLines`.
+    ///
+    /// Everything is carried, including voided lines and non-`C` tickets: what
+    /// counts as a sale is a reporting rule, and baking it into the pull would make
+    /// the rule invisible. The aggregate applies it (`trans_status = 'C'`).
+    async fn pull_ticket_lines(
+        &self,
+        from: &str,
+        to: &str,
+        limit: i64,
+    ) -> anyhow::Result<PullResult<LiveTicketLine>>;
     async fn pull_receipts(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveReceipt>>;
     async fn pull_ap(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveApInvoice>>;
     async fn pull_promos(&self) -> anyhow::Result<Vec<LivePromoRule>>;
@@ -214,6 +222,53 @@ pub struct LiveSaleLine {
     pub revenue: f64,
     pub line_type: String, // 'N' | 'S'
     pub cost: f64,
+}
+
+/// One ticket (TransHeaders), carried as-is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTicket {
+    pub branch_id: i32,
+    pub trans_no: String,
+    pub station: i32,
+    pub logged: String,
+    pub logged_utc: Option<String>,
+    pub trans_type: Option<String>,
+    pub trans_status: Option<String>,
+    pub the_user: Option<String>,
+    pub salesperson: Option<String>,
+    pub customer: Option<String>,
+    pub receipt_no: Option<String>,
+    pub lines_no: Option<i32>,
+    pub total_before_tax: Option<f64>,
+    pub total_after_tax: Option<f64>,
+    pub rounding: Option<f64>,
+    pub scan_time: Option<f64>,
+    pub pay_time: Option<f64>,
+    pub shift_id: Option<String>,
+}
+
+/// One sale line (TransLines), carried as-is.
+///
+/// `cost_till` is the POS's own per-unit cost and is never overwritten; our own
+/// basis is written beside it in `sales_lines.cost_ours`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTicketLine {
+    pub branch_id: i32,
+    pub trans_no: String,
+    pub station: i32,
+    pub line: i32,
+    pub sale_date: String,
+    pub upc: String,
+    pub line_type: Option<String>,
+    pub quantity: f64,
+    pub price: f64,
+    pub sub_before_tax: Option<f64>,
+    pub sub_after_tax: Option<f64>,
+    pub discount_id: Option<i32>,
+    pub tax_no: Option<i32>,
+    pub is_voided: bool,
+    pub reason: Option<String>,
+    pub cost_till: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

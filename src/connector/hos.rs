@@ -482,43 +482,97 @@ impl Connector for HosConnector {
         Ok(PullResult { rows: sales, next_key })
     }
 
-    async fn pull_sales_window(
+    /// Tickets for a date window. All statuses and types are carried; the
+    /// reporting rule lives in the aggregate, not here.
+    async fn pull_tickets(
         &self,
         from: &str,
         to: &str,
         limit: i64,
-    ) -> anyhow::Result<PullResult<LiveSaleLine>> {
-        // Dates are interpolated into SQL (the driver has no bind for them here),
-        // so they are parsed and re-formatted first: only a canonical YYYY-MM-DD
-        // can ever reach the query, whatever the caller passed.
+    ) -> anyhow::Result<PullResult<LiveTicket>> {
         let from = canonical_date(from)?;
         let to = canonical_date(to)?;
         let mut client = self.connect().await?;
-        // No ORDER BY and no keyset: a caller wanting everything in the range gets
-        // it unordered, and a caller seeing exactly `limit` rows splits the range
-        // instead of paging. See the trait doc for why paging this is a trap.
         let sql = format!(
-            "SELECT TOP {limit} CAST(tl.Branch AS INT), tl.UPC, CAST(tl.Quantity AS FLOAT), \
-                    CAST(tl.Price AS FLOAT) * CAST(tl.Quantity AS FLOAT), CAST(tl.Cost AS FLOAT), \
-                    tl.LineType, CONVERT(varchar(10), th.Logged, 120) \
-             FROM TransLines tl \
-             JOIN TransHeaders th ON th.TransNo = tl.TransNo AND th.Branch = tl.Branch AND th.Station = tl.Station \
-             WHERE th.TransStatus = 'C' \
-               AND th.Logged >= '{from}' AND th.Logged < DATEADD(day, 1, '{to}')");
+            "SELECT TOP {limit} CAST(Branch AS INT), CAST(TransNo AS VARCHAR(20)), CAST(Station AS INT), \
+                    CONVERT(varchar(19), Logged, 120), CONVERT(varchar(19), LoggedUTC, 120), \
+                    TransType, TransStatus, TheUser, Salesperson, Customer, Receipt, \
+                    CAST(LinesNo AS INT), CAST(TotalBeforeTax AS FLOAT), CAST(TotalAfterTax AS FLOAT), \
+                    CAST(Rounding AS FLOAT), CAST(ScanTime AS FLOAT), CAST(PayTime AS FLOAT), \
+                    CAST(ShiftId AS VARCHAR(20)) \
+             FROM TransHeaders \
+             WHERE Logged >= '{from}' AND Logged < DATEADD(day, 1, '{to}')");
         let rows = query_rows(&mut client, &sql).await?;
-        let sales = rows
+        let tickets = rows
             .iter()
-            .map(|r| LiveSaleLine {
+            .map(|r| LiveTicket {
                 branch_id: gi32(r, 0),
-                upc: gstr(r, 1),
-                units: gf(r, 2),
-                revenue: gf(r, 3),
-                cost: gf(r, 4),
-                line_type: gstr(r, 5),
-                sale_date: gstr(r, 6),
+                trans_no: gstr(r, 1),
+                station: gi32(r, 2),
+                logged: gstr(r, 3),
+                logged_utc: gs(r, 4),
+                trans_type: gs(r, 5),
+                trans_status: gs(r, 6),
+                the_user: gs(r, 7),
+                salesperson: gs(r, 8),
+                customer: gs(r, 9),
+                receipt_no: gs(r, 10),
+                lines_no: Some(gi32(r, 11)).filter(|v| *v != 0),
+                total_before_tax: Some(gf(r, 12)),
+                total_after_tax: Some(gf(r, 13)),
+                rounding: Some(gf(r, 14)),
+                scan_time: Some(gf(r, 15)),
+                pay_time: Some(gf(r, 16)),
+                shift_id: gs(r, 17),
             })
             .collect();
-        Ok(PullResult { rows: sales, next_key: None })
+        Ok(PullResult { rows: tickets, next_key: None })
+    }
+
+    /// Sale lines for a date window, driven by `TransLines` (never `ItemMovement`,
+    /// which has no row for ~1.9% of lines and whose join key omits `Line`).
+    async fn pull_ticket_lines(
+        &self,
+        from: &str,
+        to: &str,
+        limit: i64,
+    ) -> anyhow::Result<PullResult<LiveTicketLine>> {
+        let from = canonical_date(from)?;
+        let to = canonical_date(to)?;
+        let mut client = self.connect().await?;
+        let sql = format!(
+            "SELECT TOP {limit} CAST(tl.Branch AS INT), CAST(tl.TransNo AS VARCHAR(20)), CAST(tl.Station AS INT), \
+                    CAST(tl.Line AS INT), tl.UPC, tl.LineType, \
+                    CAST(tl.Quantity AS FLOAT), CAST(tl.Price AS FLOAT), \
+                    CAST(tl.SubBeforeTax AS FLOAT), CAST(tl.SubAfterTax AS FLOAT), \
+                    CAST(tl.DiscountID AS INT), CAST(tl.TaxNo AS INT), tl.IsVoided, tl.Reason, \
+                    CAST(tl.Cost AS FLOAT), CONVERT(varchar(10), th.Logged, 120) \
+             FROM TransLines tl \
+             JOIN TransHeaders th ON th.TransNo = tl.TransNo AND th.Branch = tl.Branch AND th.Station = tl.Station \
+             WHERE th.Logged >= '{from}' AND th.Logged < DATEADD(day, 1, '{to}')");
+        let rows = query_rows(&mut client, &sql).await?;
+        let lines = rows
+            .iter()
+            .map(|r| LiveTicketLine {
+                branch_id: gi32(r, 0),
+                trans_no: gstr(r, 1),
+                station: gi32(r, 2),
+                line: gi32(r, 3),
+                upc: gstr(r, 4),
+                line_type: gs(r, 5),
+                quantity: gf(r, 6),
+                price: gf(r, 7),
+                sub_before_tax: Some(gf(r, 8)),
+                sub_after_tax: Some(gf(r, 9)),
+                discount_id: Some(gi32(r, 10)).filter(|v| *v != 0),
+                tax_no: Some(gi32(r, 11)).filter(|v| *v != 0),
+                is_voided: gi(r, 12) != 0,
+                reason: gs(r, 13),
+                cost_till: gf(r, 14),
+                sale_date: gstr(r, 15),
+            })
+            .collect();
+        Ok(PullResult { rows: lines, next_key: None })
     }
 
     async fn pull_receipts(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveReceipt>> {

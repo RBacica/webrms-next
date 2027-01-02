@@ -297,6 +297,167 @@ pub async fn persist_correction_state(
     Ok(())
 }
 
+/// One dated event in a UPC's life, for the historical replay.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PoolEvent {
+    /// A goods receipt: `qty` units at `unit_cost`, dated.
+    Delivery { qty: f64, unit_cost: f64 },
+    /// A supplier return, dated.
+    Return { qty: f64 },
+    /// A day's sales of this UPC, dated. Priced from the pool as it stood then.
+    Sale { units: f64 },
+}
+
+/// Replay a UPC's pool forward in time, pricing each sale day.
+///
+/// `events` must be sorted by date (deliveries before returns before sales within a
+/// date, deliveries oldest first). Returns one `(unit_cost, source)` per sale event.
+///
+/// Why this exists: `item_cost` prices *today's* on-hand quantity from *today's*
+/// pool. Applying that to a sale from last month is an approximation, and it is the
+/// approximation every earlier restatement had to admit to. Replaying the pool as it
+/// stood on the day of the sale removes the caveat: given the receipts, the figure
+/// is reproducible.
+///
+/// The convention matches the stock valuation — the same walk, newest layers first —
+/// applied to the units *sold* rather than the units on hand, so a restatement and
+/// the stock figures are directly comparable. A return is netted against the layers
+/// that existed at the time, which is the historically correct rule (the live engine
+/// nets every return against the newest layers, whatever their date).
+pub fn replay_pool(events: &[PoolEvent], master_cost: f64) -> Vec<(f64, &'static str)> {
+    let mut layers: Vec<(f64, f64)> = Vec::new(); // newest first
+    let mut returned = 0.0f64;
+    let mut out = Vec::new();
+    for e in events {
+        match e {
+            PoolEvent::Delivery { qty, unit_cost } => layers.insert(0, (*qty, *unit_cost)),
+            PoolEvent::Return { qty } => returned += qty,
+            PoolEvent::Sale { units } => {
+                let netted = net_layers(&layers, returned);
+                out.push(fifo_blend_avg_cost(&netted, *units, master_cost));
+            }
+        }
+    }
+    out
+}
+
+/// Fill `sales_lines.cost_ours` for a window from the pool as it stood each day.
+///
+/// This is "our cost, historically": it prices what was sold, on the day it was
+/// sold, from the deliveries that existed by then. It never touches `cost_till`.
+pub async fn replay_line_costs(pool: &SqlitePool, from: &str, to: &str) -> anyhow::Result<u64> {
+    // every delivery up to the end of the window, with held corrections applied, so
+    // the replay sees the same pool the live engine does
+    let raw: Vec<(String, i64, String, f64, f64)> = sqlx::query_as(
+        "SELECT rl.upc, rl.receipt_id, substr(r.logged, 1, 10), \
+               CAST(rl.quantity AS REAL), CAST(COALESCE(rl.unit_cost, 0) AS REAL) \
+         FROM receipt_lines rl JOIN receipts r ON r.id = rl.receipt_id \
+         WHERE r.trans_type IN ('G','I') AND rl.quantity > 0 \
+           AND r.logged < DATE(?1, '+1 day') \
+         ORDER BY rl.upc, r.logged, r.id",
+    )
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+
+    let corrections: Vec<Correction> = load_corrections(pool)
+        .await?
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let mut flat: Vec<(String, i64, f64, f64)> =
+        raw.iter().map(|r| (r.0.clone(), r.1, r.3, r.4)).collect();
+    apply_corrections(&mut flat, &corrections);
+
+    let returns: Vec<(String, String, f64)> = sqlx::query_as(
+        "SELECT rl.upc, substr(r.logged, 1, 10), CAST(SUM(rl.quantity) AS REAL) \
+         FROM receipt_lines rl JOIN receipts r ON r.id = rl.receipt_id \
+         WHERE r.trans_type = 'Z' AND rl.quantity > 0 AND r.logged < DATE(?1, '+1 day') \
+         GROUP BY rl.upc, substr(r.logged, 1, 10)",
+    )
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+
+    // what was sold, per UPC per day. The walk does not need the branch: layers are
+    // held per UPC, not per branch, so only the priced quantity varies.
+    let sales: Vec<(String, String, f64)> = sqlx::query_as(
+        "SELECT upc, sale_date, CAST(SUM(quantity) AS REAL) FROM sales_lines \
+         WHERE sale_date >= ?1 AND sale_date <= ?2 GROUP BY upc, sale_date",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+
+    let masters: Vec<(String, f64)> =
+        // CAST the whole expression: COALESCE(x, 0) yields the INTEGER literal 0
+        // when x is NULL, and sqlx decodes by runtime type, so an uncast f64 bind
+        // fails the moment one item has no cost (a sales-only placeholder does).
+        sqlx::query_as("SELECT upc, CAST(COALESCE(cost, 0) AS REAL) FROM items")
+            .fetch_all(pool)
+            .await?;
+    let master_of: HashMap<&str, f64> = masters.iter().map(|(u, c)| (u.as_str(), *c)).collect();
+
+    // group every event by UPC: (date, kind, receipt id, event)
+    let mut by_upc: HashMap<&str, Vec<(String, u8, i64, PoolEvent)>> = HashMap::new();
+    for (i, (upc, _rid, qty, cost)) in flat.iter().enumerate() {
+        by_upc.entry(upc.as_str()).or_default().push((
+            raw[i].2.clone(),
+            0,
+            raw[i].1,
+            PoolEvent::Delivery { qty: *qty, unit_cost: *cost },
+        ));
+    }
+    for (upc, date, qty) in &returns {
+        by_upc
+            .entry(upc.as_str())
+            .or_default()
+            .push((date.clone(), 1, 0, PoolEvent::Return { qty: *qty }));
+    }
+    for (upc, date, units) in &sales {
+        by_upc
+            .entry(upc.as_str())
+            .or_default()
+            .push((date.clone(), 2, 0, PoolEvent::Sale { units: *units }));
+    }
+
+    let mut written: u64 = 0;
+    let mut tx = pool.begin().await?;
+    for (upc, mut evs) in by_upc {
+        // date order; within a date deliveries (oldest id first, so the newest lands
+        // on top of the pool), then returns, then the day's sales
+        evs.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+        let events: Vec<PoolEvent> = evs.iter().map(|e| e.3.clone()).collect();
+        let master = master_of.get(upc).copied().unwrap_or(0.0);
+        let priced = replay_pool(&events, master);
+
+        let mut idx = 0usize;
+        for e in &evs {
+            if let PoolEvent::Sale { .. } = e.3 {
+                let (unit_cost, source) = priced[idx];
+                idx += 1;
+                written += sqlx::query(
+                    "UPDATE sales_lines SET cost_ours = ?1, cost_ours_source = ?2, \
+                            cost_ours_asof = ?3 \
+                     WHERE upc = ?4 AND sale_date = ?5",
+                )
+                .bind(unit_cost)
+                .bind(source)
+                .bind(&e.0)
+                .bind(upc)
+                .bind(&e.0)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            }
+        }
+    }
+    tx.commit().await?;
+    tracing::info!("cost replay: priced {written} sale lines in {from}..{to}");
+    Ok(written)
+}
+
 /// Our receipt-derived unit cost for one UPC, with its provenance.
 ///
 /// `branch = Some(id)` costs that branch's on-hand quantity. `None` costs every
@@ -656,5 +817,59 @@ mod tests {
         assert_eq!(drifted, vec!["8001110016303|3430".to_string()]);
         assert_eq!(layers.len(), 1, "nothing added for a line that is not there");
         assert_eq!(layers[0].3, 6.95);
+    }
+
+    #[test]
+    fn the_replay_prices_a_sale_from_the_layers_of_that_day() {
+        let events = vec![
+            PoolEvent::Delivery { qty: 10.0, unit_cost: 4.0 },
+            PoolEvent::Sale { units: 2.0 },
+        ];
+        let out = replay_pool(&events, 9.0);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].0 - 4.0).abs() < 1e-9, "got {}", out[0].0);
+        assert_eq!(out[0].1, "fifo");
+    }
+
+    #[test]
+    fn a_later_delivery_does_not_rewrite_an_earlier_sale() {
+        // The whole point of the replay: day 1's sale is priced from day 1's pool,
+        // not from the delivery that arrived on day 2 — which is what applying
+        // today's item_cost to an old sale would do.
+        let events = vec![
+            PoolEvent::Delivery { qty: 10.0, unit_cost: 4.0 },
+            PoolEvent::Sale { units: 1.0 },
+            PoolEvent::Delivery { qty: 10.0, unit_cost: 6.0 },
+            PoolEvent::Sale { units: 1.0 },
+        ];
+        let out = replay_pool(&events, 9.0);
+        assert!((out[0].0 - 4.0).abs() < 1e-9, "day 1, got {}", out[0].0);
+        assert!((out[1].0 - 6.0).abs() < 1e-9, "day 2 takes the newer layer, got {}", out[1].0);
+    }
+
+    #[test]
+    fn a_return_nets_against_the_layers_that_existed_then() {
+        // delivery 10 @ 4, the whole lot returned, then a sale: the pool is empty, so
+        // the sale falls back to the master cost rather than being priced at 4.
+        let events = vec![
+            PoolEvent::Delivery { qty: 10.0, unit_cost: 4.0 },
+            PoolEvent::Return { qty: 10.0 },
+            PoolEvent::Sale { units: 1.0 },
+        ];
+        let out = replay_pool(&events, 9.0);
+        assert_eq!(out[0].1, "master");
+        assert!((out[0].0 - 9.0).abs() < 1e-9, "got {}", out[0].0);
+    }
+
+    #[test]
+    fn a_sale_bigger_than_the_pool_blends_with_the_master() {
+        let events = vec![
+            PoolEvent::Delivery { qty: 1.0, unit_cost: 4.0 },
+            PoolEvent::Sale { units: 3.0 },
+        ];
+        let out = replay_pool(&events, 10.0);
+        assert_eq!(out[0].1, "blend");
+        // 1 @ 4 + 2 @ 10 = 24 / 3 = 8
+        assert!((out[0].0 - 8.0).abs() < 1e-9, "got {}", out[0].0);
     }
 }

@@ -1,10 +1,10 @@
 // `repull_sales_window` tests.
 //
-// `sales_daily` is an ADD aggregate — each sale line adds into its
-// (branch, upc, date) bucket — so re-pulling a window *without* clearing it would
-// double every figure in that window. That is the hazard these tests exist for:
-// the re-pull must replace, not accumulate, and it must not touch dates outside
-// the window it was asked for.
+// The re-pull now carries the transactions themselves (`sales_tickets` /
+// `sales_lines`) and derives `sales_daily` from them. What these tests hold to is
+// unchanged: the re-pull must *replace* a window, never accumulate into it, and it
+// must not touch dates outside the window it was asked for — `sales_daily` is an
+// ADD aggregate, so re-adding without clearing would double every figure in range.
 //
 // A stub connector feeds the re-pull instead of a live POS, which also exercises
 // the keyset paging loop.
@@ -59,20 +59,75 @@ impl Connector for Stub {
     async fn pull_pricing_groups(&self) -> anyhow::Result<Vec<LivePricingGroup>> { Ok(vec![]) }
     async fn pull_pricing_sets(&self) -> anyhow::Result<Vec<LivePricingSet>> { Ok(vec![]) }
 
-    /// Serves the lines inside the requested window, capped at `limit` — which is
+    /// Serves the tickets inside the requested window, capped at `limit` — which is
     /// all the caller may rely on: a full response means "range too big, split it".
-    async fn pull_sales_window(
+    async fn pull_tickets(
         &self,
         from: &str,
         to: &str,
         limit: i64,
-    ) -> anyhow::Result<PullResult<LiveSaleLine>> {
-        let page: Vec<LiveSaleLine> = self
+    ) -> anyhow::Result<PullResult<LiveTicket>> {
+        let page: Vec<LiveTicket> = self
             .lines
             .iter()
-            .filter(|l| l.sale_date.as_str() >= from && l.sale_date.as_str() <= to)
+            .enumerate()
+            .filter(|(_, l)| l.sale_date.as_str() >= from && l.sale_date.as_str() <= to)
             .take(limit as usize)
-            .map(|l| (*l).clone())
+            .map(|(i, l)| LiveTicket {
+                branch_id: l.branch_id,
+                trans_no: (i + 1).to_string(),
+                station: 1,
+                logged: format!("{} 12:00:00", l.sale_date),
+                logged_utc: None,
+                trans_type: Some("C".into()),
+                trans_status: Some("C".into()),
+                the_user: None,
+                salesperson: None,
+                customer: None,
+                receipt_no: None,
+                lines_no: Some(1),
+                total_before_tax: Some(l.revenue / 1.15),
+                total_after_tax: Some(l.revenue),
+                rounding: Some(0.0),
+                scan_time: None,
+                pay_time: None,
+                shift_id: None,
+            })
+            .collect();
+        Ok(PullResult { rows: page, next_key: None })
+    }
+
+    /// One line per ticket, mirroring `lines`.
+    async fn pull_ticket_lines(
+        &self,
+        from: &str,
+        to: &str,
+        limit: i64,
+    ) -> anyhow::Result<PullResult<LiveTicketLine>> {
+        let page: Vec<LiveTicketLine> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.sale_date.as_str() >= from && l.sale_date.as_str() <= to)
+            .take(limit as usize)
+            .map(|(i, l)| LiveTicketLine {
+                branch_id: l.branch_id,
+                trans_no: (i + 1).to_string(),
+                station: 1,
+                line: 1,
+                sale_date: l.sale_date.clone(),
+                upc: l.upc.clone(),
+                line_type: Some(l.line_type.clone()),
+                quantity: l.units,
+                price: if l.units != 0.0 { l.revenue / l.units } else { 0.0 },
+                sub_before_tax: Some(l.revenue / 1.15),
+                sub_after_tax: Some(l.revenue),
+                discount_id: None,
+                tax_no: None,
+                is_voided: false,
+                reason: None,
+                cost_till: l.cost,
+            })
             .collect();
         Ok(PullResult { rows: page, next_key: None })
     }
@@ -251,4 +306,46 @@ async fn an_oversized_range_is_split_not_truncated() {
         .await
         .unwrap();
     assert!((rev2 - 210.0).abs() < 1e-6, "idempotent under splitting too, got {rev2}");
+}
+
+
+#[tokio::test]
+async fn the_replay_prices_a_sale_at_our_cost_and_leaves_the_till_figure_alone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pool = webrms_next::db::init_pool(tmp.path()).await.expect("pool");
+    seed_prereqs(&pool).await;
+    // a delivery of 20 units at 4.00, the day before the sale
+    sqlx::query(
+        "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) \
+         VALUES (900, 2, 900, 1, 'G', 80.0, '2026-12-01 09:00:00')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) \
+         VALUES (900, '5010677014205', 20.0, 4.00, 80.0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // the till says the cost was 7.00 a unit; our layer says 4.00
+    let stub = Stub {
+        lines: vec![line("5010677014205", "2026-12-02", 2.0, 40.0, 7.00, "N")],
+    };
+    webrms_next::ingest::repull_sales_window(&pool, &stub, "2026-12-02", "2026-12-02")
+        .await
+        .expect("repull");
+
+    let (ours, till, src): (f64, f64, String) = sqlx::query_as(
+        "SELECT cost_ours, cost_till, cost_ours_source FROM sales_lines \
+         WHERE upc = '5010677014205'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((ours - 4.0).abs() < 1e-9, "our basis is the receipt layer, got {ours}");
+    assert!((till - 7.00).abs() < 1e-9, "the till's own figure must be untouched, got {till}");
+    assert_eq!(src, "fifo");
 }
