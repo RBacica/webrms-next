@@ -12,6 +12,7 @@
 "use strict";
 
 import { costBasis } from "../cost-basis.js";
+import { autoRefresh, wireRefresh } from "../live.js";
 
 export async function render(el, { API, SERVER }) {
   // Branch focus. A group install (HoS / remote-hos) gets a picker over every
@@ -27,6 +28,9 @@ export async function render(el, { API, SERVER }) {
   const branchAmp = () => (branch && branch !== "ALL" ? `&branch=${branch}` : "");
 
   await draw();
+  // The landing page stays current: the till data behind it moves every minute, so
+  // the screen moves with it rather than only on navigation.
+  autoRefresh(el, draw);
 
   async function draw() {
     const now = new Date();
@@ -49,6 +53,9 @@ export async function render(el, { API, SERVER }) {
         await draw();
       };
     }
+    // After every redraw: the button above was just rebuilt, so it needs its handler
+    // back.
+    wireRefresh(el, "#ov-refresh", draw);
 
     // async slices fill after first paint
     const p = branchQ();
@@ -150,7 +157,10 @@ function overviewHtml(ov, ctx) {
   const pays = (b.payments || []).map((p) => `<span class="ov-chip">${esc(p.media)} ${p.share_pct.toFixed(1)}%</span>`).join("") || `<span class="muted">—</span>`;
 
   return `<div class="ov">
-    <div class="toolbar">${branchPicker(ctx ? ctx.branches : [], ctx ? ctx.branch : "ALL", ctx ? ctx.SERVER : {})}</div>
+    <div class="toolbar">${branchPicker(ctx ? ctx.branches : [], ctx ? ctx.branch : "ALL", ctx ? ctx.SERVER : {})}
+      <span style="flex:1"></span>
+      <button id="ov-refresh" class="secondary" title="Re-fetch now">↻ Refresh</button>
+    </div>
     <div class="ov-summary">${dailyLine}${weeklyLine}${statsLine}</div>
     <div class="ov-grid">
       <div class="ov-block">

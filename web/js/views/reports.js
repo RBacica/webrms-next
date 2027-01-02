@@ -6,6 +6,7 @@
 "use strict";
 
 import { costBasisLine, salesCostNote } from "../cost-basis.js";
+import { autoRefresh, wireRefresh, stampNow } from "../live.js";
 
 const REPORTS = [
   { id: "ranking", label: "Store Ranking" },
@@ -34,6 +35,8 @@ export async function render(el, { API, SERVER }) {
         ${REPORTS.map((r, i) => `<button data-rp="${r.id}" class="${i === 0 ? "active" : "secondary"}">${r.label}</button>`).join("")}
       </div>
       <button id="rp-csv" class="secondary">CSV</button>
+      <button id="rp-refresh" class="secondary" title="Re-fetch with the current branch and dates">↻ Refresh</button>
+      <span id="rp-updated" class="muted"></span>
     </div>
     <div id="rp-msg" class="msg"></div>
   </div>
@@ -236,7 +239,11 @@ export async function render(el, { API, SERVER }) {
           break;
         }
       }
-    } catch (e) { $("#rp-msg").className = "msg error"; $("#rp-msg").textContent = e.message; }
+    } catch (e) { $("#rp-msg").className = "msg error"; $("#rp-msg").textContent = e.message; return; }
+    // When this view last read the server. Not the same claim as how old the data
+    // is — the status pill carries that — and saying which one it is is the point.
+    const stamp = $("#rp-updated");
+    if (stamp) stamp.textContent = stampNow();
   }
 
   // ── Store ranking — branch league table ────────────────────────────────────
@@ -397,8 +404,15 @@ export async function render(el, { API, SERVER }) {
   }
   $("rp-branch") && ($("rp-branch").onchange = run);
   $("rp-dept-filter") && ($("rp-dept-filter").onchange = run);
+  // The toolbar is built once here and only #rp-results is replaced afterwards, so
+  // this button keeps its handler — unlike the Overview's, which is rebuilt each draw.
+  wireRefresh(el, "#rp-refresh", run);
 
   run();
+  // Reports and the Overview re-read on the connector's cadence; the interactive
+  // views (ordering, payables, stocktake) deliberately do not — a redraw would
+  // clobber a form with work in progress.
+  autoRefresh(el, run);
 }
 
 function tbl(head, body) {
