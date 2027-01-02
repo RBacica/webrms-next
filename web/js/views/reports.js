@@ -5,7 +5,7 @@
 // All read-only, date/branch aware.
 "use strict";
 
-import { costBasisLine } from "../cost-basis.js";
+import { costBasisLine, salesCostNote } from "../cost-basis.js";
 
 const REPORTS = [
   { id: "ranking", label: "Store Ranking" },
@@ -110,14 +110,17 @@ export async function render(el, { API, SERVER }) {
           lastData = { head: ["Date", "Txns", "Gross", "Cost", "Net"], rows: d.daily.map((r) => [r.date, r.txns, `$${r.gross_total}`, `$${r.cost}`, `$${r.net}`]) };
           res.innerHTML = tbl(["Date", "Txns", "Gross (excl)", "Cost", "Net"],
             d.daily.map((r) => `<tr><td>${esc(r.date)}</td><td class="num">${r.txns}</td><td class="num">${fmt$(r.gross_total)}</td><td class="num">${fmt$(r.cost)}</td><td class="num">${fmt$(r.net)}</td></tr>`).join("") +
-            `<tr class="ov-total-row"><td>${d.totals.date}</td><td class="num">${d.totals.txns}</td><td class="num">${fmt$(d.totals.gross_total)}</td><td class="num">${fmt$(d.totals.cost)}</td><td class="num">${fmt$(d.totals.net)}</td></tr>`);
+            `<tr class="ov-total-row"><td>${d.totals.date}</td><td class="num">${d.totals.txns}</td><td class="num">${fmt$(d.totals.gross_total)}</td><td class="num">${fmt$(d.totals.cost)}</td><td class="num">${fmt$(d.totals.net)}</td></tr>`)
+            + salesCostNote(d.totals.cost, d.totals.cost_till);
           break;
         }
         case "depts": {
           showDeptFilter(true);
           const d = await API.get(`/api/reports/depts?from=${f}&to=${t}${branchQ()}${deptQ()}`);
           lastData = null;
-          res.innerHTML = d.map((dept) => `
+          const deptCost = d.reduce((a, x) => a + (x.cost || 0), 0);
+          const deptTill = d.reduce((a, x) => a + (x.cost_till || 0), 0);
+          res.innerHTML = salesCostNote(deptCost, deptTill) + (d.map((dept) => `
             <div class="panel" style="margin-bottom:10px">
               <h3>${esc(dept.dept_name)} <span class="muted">· target ${dept.target_margin}% · ${fmt$(dept.net)} net / ${fmt$(dept.cost)} cost</span></h3>
               <div class="table-wrap"><table>
@@ -126,7 +129,7 @@ export async function render(el, { API, SERVER }) {
                   <td>${esc(p.name)}<div class="muted">${esc(p.upc)}</div></td>
                   <td class="num">${p.units}</td><td class="num">${fmt$(p.net)}</td><td class="num">${fmt$(p.margin_amt)}</td>
                 </tr>`).join("")}</tbody></table></div>
-            </div>`).join("") || '<div class="placeholder"><h2>No sales in range</h2></div>';
+            </div>`).join("") || '<div class="placeholder"><h2>No sales in range</h2></div>');
           break;
         }
         case "stock": {
@@ -308,7 +311,11 @@ export async function render(el, { API, SERVER }) {
           <span class="stat-lbl">best change${best && best.change_pct != null ? ` ${best.change_pct > 0 ? "+" : ""}${best.change_pct.toFixed(1)}%` : ""}</span></div>
       </div>
       ${SERVER.mode === "bos" ? '<div class="muted" style="padding:4px 2px">Branch install — only the stores this install holds data for are listed.</div>' : ""}
-      ${table}`;
+      ${table}
+      ${salesCostNote(
+        rows.reduce((a, r) => a + (r.cost || 0), 0),
+        rows.reduce((a, r) => a + (r.cost_till || 0), 0)
+      )}`;
 
     for (const b of res.querySelectorAll("[data-period]")) {
       b.onclick = () => { rankPeriod = b.dataset.period; run(); };

@@ -12,12 +12,24 @@
 use async_trait::async_trait;
 use webrms_next::connector::*;
 
-struct Stub {
-    lines: Vec<LiveSaleLine>,
+/// The fixture is the test's own shape now — `LiveSaleLine` went with the
+/// `ItemMovement` pull it existed to serve.
+struct Fixture {
+    branch_id: i32,
+    upc: String,
+    sale_date: String,
+    units: f64,
+    revenue: f64,
+    cost: f64,
+    line_type: String,
 }
 
-fn line(upc: &str, date: &str, units: f64, revenue: f64, cost: f64, lt: &str) -> LiveSaleLine {
-    LiveSaleLine {
+struct Stub {
+    lines: Vec<Fixture>,
+}
+
+fn line(upc: &str, date: &str, units: f64, revenue: f64, cost: f64, lt: &str) -> Fixture {
+    Fixture {
         branch_id: 2,
         upc: upc.to_string(),
         sale_date: date.to_string(),
@@ -45,9 +57,6 @@ impl Connector for Stub {
     async fn pull_hourly(&self, _b: i32, _s: &str) -> anyhow::Result<Vec<LiveHourly>> { Ok(vec![]) }
     async fn pull_basket(&self, _b: i32, _s: &str) -> anyhow::Result<LiveBasket> {
         Ok(LiveBasket { depts: vec![], bands: vec![], voids: vec![] })
-    }
-    async fn pull_sales(&self, _hw: &HighWater, _l: i64) -> anyhow::Result<PullResult<LiveSaleLine>> {
-        Ok(PullResult { rows: vec![], next_key: None })
     }
     async fn pull_receipts(&self, _hw: &HighWater, _l: i64) -> anyhow::Result<PullResult<LiveReceipt>> {
         Ok(PullResult { rows: vec![], next_key: None })
@@ -147,6 +156,23 @@ async fn seed_prereqs(pool: &sqlx::SqlitePool) {
     .execute(pool)
     .await
     .unwrap();
+    // A delivery, so our basis is a real layer rather than the master fallback — and
+    // deliberately NOT the cost the fixture's sale lines carry, so the test can tell
+    // our figure and the till's apart.
+    sqlx::query(
+        "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) \
+         VALUES (800, 2, 800, 1, 'G', 60.0, '2026-11-20 09:00:00')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) \
+         VALUES (800, '5010677014205', 20.0, 3.00, 60.0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn seed_window_rows(pool: &sqlx::SqlitePool) {
@@ -189,17 +215,26 @@ async fn repull_replaces_the_window_and_is_idempotent() {
         .expect("repull");
     assert_eq!(n, 2, "both lines in the window");
 
-    let (rev, cost, units): (f64, f64, f64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(revenue),0), COALESCE(SUM(cost_amount),0), COALESCE(SUM(units),0) \
+    let (rev, cost, till_cost, margin, units): (f64, f64, f64, f64, f64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(revenue),0), COALESCE(SUM(cost_amount),0), \
+                COALESCE(SUM(cost_till_amount),0), COALESCE(SUM(line_margin),0), \
+                COALESCE(SUM(units),0) \
          FROM sales_daily WHERE upc = '5010677014205'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!((rev - 125.0).abs() < 1e-6, "100 + 25 = 125, got {rev} (the stale 9999 must be gone)");
-    // `cost` on a sale line is PER UNIT (ingest multiplies by units):
+    // cost_amount is OUR basis now — the 3.00 layer, not the lines' 40.00/10.00
+    assert!((cost - 15.0).abs() < 1e-6, "5 units from the 3.00 layer = 15.00, got {cost}");
+    // ...and the till's own figure is kept beside it, per unit x units:
     // (40.00 x 4) + (10.00 x 1) = 170.00
-    assert!((cost - 170.0).abs() < 1e-6, "4 x 40.00 + 1 x 10.00 = 170.00, got {cost}");
+    assert!(
+        (till_cost - 170.0).abs() < 1e-6,
+        "the till's figure must survive on its own column, got {till_cost}"
+    );
+    // margin follows the cost in use, or the two disagree
+    assert!((margin - 110.0).abs() < 1e-6, "125.00 - 15.00 = 110.00, got {margin}");
     assert!((units - 5.0).abs() < 1e-6, "4 + 1 = 5, got {units}");
 
     // run it again: an ADD aggregate would now read 250 — the window must replace

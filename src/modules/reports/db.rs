@@ -20,7 +20,10 @@ pub struct DailyRow {
     pub gross_excl_gst: f64,
     pub gross_total: f64,
     pub net: f64,
+    /// Cost of sales on OUR receipt-derived basis (`sales_daily.cost_amount`).
     pub cost: f64,
+    /// What the tills recorded for the same rows, for disclosure only.
+    pub cost_till: f64,
 }
 
 #[derive(Debug, serde::Serialize, Clone)]
@@ -40,7 +43,10 @@ pub struct ProductSales {
     pub units: f64,
     pub gross_excl_gst: f64,
     pub gross_total: f64,
+    /// Cost of sales on our basis.
     pub cost: f64,
+    /// What the tills recorded, for disclosure only.
+    pub cost_till: f64,
     pub net: f64,
     /// gross excl GST − cost (profitability)
     pub margin_amt: f64,
@@ -55,6 +61,7 @@ pub struct DeptSales {
     pub gross_excl_gst: f64,
     pub gross_total: f64,
     pub cost: f64,
+    pub cost_till: f64,
     pub net: f64,
     pub products: Vec<ProductSales>,
 }
@@ -226,7 +233,8 @@ pub async fn daily_summary(
 ) -> anyhow::Result<DailyReport> {
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT sale_date, COUNT(DISTINCT branch_id || '|' || upc), \
-                CAST(SUM(revenue) AS REAL), CAST(SUM(cost_amount) AS REAL), CAST(SUM(units) AS REAL) \
+                CAST(SUM(revenue) AS REAL), CAST(SUM(cost_amount) AS REAL), CAST(SUM(units) AS REAL), \
+                CAST(COALESCE(SUM(cost_till_amount), 0) AS REAL) \
          FROM sales_daily WHERE sale_date >= ",
     );
     qb.push_bind(from).push(" AND sale_date <= ").push_bind(to); // inclusive 'to'
@@ -234,9 +242,9 @@ pub async fn daily_summary(
         qb.push(" AND branch_id = ").push_bind(b);
     }
     qb.push(" GROUP BY sale_date ORDER BY sale_date");
-    let rows: Vec<(String, i64, f64, f64, f64)> = qb.build_query_as().fetch_all(pool).await?;
+    let rows: Vec<(String, i64, f64, f64, f64, f64)> = qb.build_query_as().fetch_all(pool).await?;
     let mut daily = Vec::new();
-    for (date, txns, gross_total, cost, _units) in rows {
+    for (date, txns, gross_total, cost, _units, cost_till) in rows {
         daily.push(DailyRow {
             date,
             txns,
@@ -244,6 +252,7 @@ pub async fn daily_summary(
             gross_total,
             net: gross_total,
             cost,
+            cost_till,
         });
     }
     let totals = DailyRow {
@@ -253,6 +262,7 @@ pub async fn daily_summary(
         gross_total: daily.iter().map(|r| r.gross_total).sum(),
         net: daily.iter().map(|r| r.net).sum(),
         cost: daily.iter().map(|r| r.cost).sum(),
+        cost_till: daily.iter().map(|r| r.cost_till).sum(),
     };
     Ok(DailyReport {
         from: from.into(),
@@ -275,7 +285,8 @@ pub async fn dept_sales(
         "SELECT COALESCE(i.department_id, 0), COALESCE(d.name, 'Unknown'), CAST(COALESCE(d.target_margin, 0) AS REAL), \
                 sd_upc.upc, COALESCE(i.description, sd_upc.upc), COALESCE(d.name, ''), \
                 SUM(sd_upc.units), CAST(SUM(sd_upc.revenue) AS REAL), CAST(SUM(sd_upc.cost_amount) AS REAL), \
-                CAST(SUM(sd_upc.line_margin) AS REAL) \
+                CAST(SUM(sd_upc.line_margin) AS REAL), \
+                CAST(COALESCE(SUM(sd_upc.cost_till_amount), 0) AS REAL) \
          FROM sales_daily sd_upc \
          LEFT JOIN items i ON i.upc = sd_upc.upc \
          LEFT JOIN departments d ON d.id = i.department_id \
@@ -291,11 +302,11 @@ pub async fn dept_sales(
     qb.push(" AND (d.name IS NULL OR d.name NOT IN ('Non Sales','EPay')) \
              GROUP BY i.department_id, d.name, d.target_margin, sd_upc.upc, i.description \
              ORDER BY d.name, SUM(sd_upc.revenue) DESC");
-    let rows: Vec<(i64, String, f64, String, String, String, f64, f64, f64, f64)> =
+    let rows: Vec<(i64, String, f64, String, String, String, f64, f64, f64, f64, f64)> =
         qb.build_query_as().fetch_all(pool).await?;
 
     let mut depts: Vec<DeptSales> = Vec::new();
-    for (dept_id, dept_name, target_margin, upc, name, subdept, units, gross_total, cost, margin) in rows {
+    for (dept_id, dept_name, target_margin, upc, name, subdept, units, gross_total, cost, margin, cost_till) in rows {
         // find or create the dept bucket
         let bucket = match depts.iter_mut().find(|d| d.dept_id == dept_id) {
             Some(b) => b,
@@ -308,6 +319,7 @@ pub async fn dept_sales(
                     gross_excl_gst: 0.0,
                     gross_total: 0.0,
                     cost: 0.0,
+                    cost_till: 0.0,
                     net: 0.0,
                     products: Vec::new(),
                 });
@@ -319,6 +331,7 @@ pub async fn dept_sales(
         bucket.gross_excl_gst += gross_excl;
         bucket.gross_total += gross_total;
         bucket.cost += cost;
+        bucket.cost_till += cost_till;
         bucket.net += gross_total;
         bucket.products.push(ProductSales {
             upc,
@@ -328,6 +341,7 @@ pub async fn dept_sales(
             gross_excl_gst: gross_excl,
             gross_total,
             cost,
+            cost_till,
             net: gross_total,
             margin_amt: margin,
         });
@@ -1129,7 +1143,10 @@ pub struct BranchRank {
     pub is_ho: bool,
     pub gross_total: f64,
     pub gross_excl_gst: f64,
+    /// Cost of sales on OUR receipt-derived basis — this is what `gp_pct` uses.
     pub cost: f64,
+    /// What the tills recorded, for disclosure only (never used in the arithmetic).
+    pub cost_till: f64,
     /// Gross profit %, GST-exclusive (gross/1.15 − cost). None when no sales.
     pub gp_pct: Option<f64>,
     pub units: f64,
@@ -1152,13 +1169,14 @@ pub struct BranchRanking {
     pub branches: Vec<BranchRank>,
 }
 
-struct SiteTotals {
-    branch_id: i64,
-    name: String,
-    short_name: String,
-    is_ho: bool,
-    gross: f64,
-    cost: f64,
+pub struct SiteTotals {
+    pub branch_id: i64,
+    pub name: String,
+    pub short_name: String,
+    pub is_ho: bool,
+    pub gross: f64,
+    pub cost: f64,
+    pub cost_till: f64,
     units: f64,
     sale_days: i64,
     last_sale: Option<String>,
@@ -1201,10 +1219,12 @@ async fn site_totals(
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT b.id, COALESCE(b.name,''), COALESCE(b.short_name,''), b.is_ho, \
                 CAST(COALESCE(s.gross,0) AS REAL), CAST(COALESCE(s.cost,0) AS REAL), \
+                CAST(COALESCE(s.cost_till,0) AS REAL), \
                 CAST(COALESCE(s.units,0) AS REAL), COALESCE(s.sale_days,0), s.last_sale_date, \
                 CAST(COALESCE(h.txns,0) AS INTEGER) \
          FROM branches b \
          LEFT JOIN (SELECT branch_id, SUM(revenue) AS gross, SUM(cost_amount) AS cost, \
+                           COALESCE(SUM(cost_till_amount), 0) AS cost_till, \
                            SUM(units) AS units, COUNT(DISTINCT sale_date) AS sale_days, \
                            MAX(sale_date) AS last_sale_date \
                     FROM sales_daily WHERE sale_date >= ",
@@ -1224,12 +1244,12 @@ async fn site_totals(
         qb.push(" AND b.id = ").push_bind(b);
     }
     qb.push(" ORDER BY COALESCE(s.gross,0) DESC, b.id");
-    let rows: Vec<(i64, String, String, bool, f64, f64, f64, i64, Option<String>, i64)> =
+    let rows: Vec<(i64, String, String, bool, f64, f64, f64, f64, i64, Option<String>, i64)> =
         qb.build_query_as().fetch_all(pool).await?;
     Ok(rows
         .into_iter()
-        .map(|(branch_id, name, short_name, is_ho, gross, cost, units, sale_days, last_sale, txns)| {
-            SiteTotals { branch_id, name, short_name, is_ho, gross, cost, units, sale_days, last_sale, txns }
+        .map(|(branch_id, name, short_name, is_ho, gross, cost, cost_till, units, sale_days, last_sale, txns)| {
+            SiteTotals { branch_id, name, short_name, is_ho, gross, cost, cost_till, units, sale_days, last_sale, txns }
         })
         .collect())
 }
@@ -1342,6 +1362,7 @@ pub async fn branch_ranking(
                 gross_total: round2(t.gross),
                 gross_excl_gst: round2(gross_excl_gst),
                 cost: round2(t.cost),
+                cost_till: round2(t.cost_till),
                 gp_pct,
                 units: t.units,
                 txns,

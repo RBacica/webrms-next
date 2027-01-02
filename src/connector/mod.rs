@@ -41,12 +41,6 @@ pub trait Connector: Send + Sync {
     /// Basket analytics for one branch (dept composition + size bands + voids),
     /// since = YYYY-MM-DD ('' = full history).
     async fn pull_basket(&self, branch_id: i32, since: &str) -> anyhow::Result<LiveBasket>;
-    /// DEPRECATED — the poll no longer calls this. It is the `ItemMovement`-driven
-    /// incremental pull, which has no row for ~1.9% of sale lines and whose join
-    /// key omits `Line` (so a ticket selling one UPC twice can fan out). Sales are
-    /// now carried as transactions by date window (`pull_tickets` /
-    /// `pull_ticket_lines`). Kept only until the dead path is deleted.
-    async fn pull_sales(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveSaleLine>>;
     /// Tickets (headers) for a date window, every status and type.
     ///
     /// The window is inclusive of `from` and `to` (both YYYY-MM-DD, local). No
@@ -213,16 +207,6 @@ pub struct LiveStock {
     pub as_of: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveSaleLine {
-    pub branch_id: i32,
-    pub upc: String,
-    pub sale_date: String, // YYYY-MM-DD
-    pub units: f64,
-    pub revenue: f64,
-    pub line_type: String, // 'N' | 'S'
-    pub cost: f64,
-}
 
 /// One ticket (TransHeaders), carried as-is.
 #[derive(Debug, Clone, Serialize, Deserialize)]

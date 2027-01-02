@@ -70,3 +70,29 @@ export async function costBasisLine(API) {
     `</div>`
   );
 }
+
+/**
+ * A one-line note for a SALES surface whose cost/GP figure is now on our basis.
+ *
+ * Sales cost used to be whatever the tills were told, and every GP% on every sales
+ * report inherited it — 1.64 points of GP understated on the full history. It is now
+ * our receipt-derived basis (each sale priced from the pool as it stood on its own
+ * day), so the number on screen is *not* the number the POS would print. The reader
+ * is entitled to know that, and to know how far apart they are, without being asked
+ * to take it on trust.
+ *
+ * Returns "" when there is nothing worth saying — no till figure available, or the
+ * two bases agree to within a rounding whisker.
+ */
+export function salesCostNote(ours, till) {
+  if (!till || !ours) return "";
+  const money = (v) => "$" + v.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const diff_pct = ((ours - till) / till) * 100;
+  if (Math.abs(diff_pct) < 0.05) return "";
+  const dir = till > ours ? "more" : "less";
+  return (
+    `<div class="cost-basis">Cost of sales is our receipt-derived basis` +
+    ` · the tills recorded <b>${money(till)}</b> for the same window` +
+    ` — <b>${Math.abs(diff_pct).toFixed(1)}%</b> ${dir} than ours (${money(ours)})</div>`
+  );
+}

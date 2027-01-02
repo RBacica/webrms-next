@@ -130,85 +130,6 @@ pub async fn ingest_stock<C: Connector + ?Sized>(pool: &SqlitePool, conn: &C, so
     Ok(total)
 }
 
-pub async fn ingest_sales<C: Connector + ?Sized>(pool: &SqlitePool, conn: &C, source: &str) -> anyhow::Result<u64> {
-    let mut hw = load_hw(pool, source, "sales").await?;
-    let mut total: u64 = 0;
-    loop {
-        let batch = conn.pull_sales(&hw, BATCH).await?;
-        let n = batch.rows.len();
-        if n == 0 { break; }
-        let mut tx = pool.begin().await?;
-        for s in &batch.rows {
-            apply_sale(&mut tx, s).await?;
-        }
-        if let Some(k) = &batch.next_key {
-            set_hw(&mut tx, source, "sales", k).await?;
-        }
-        tx.commit().await?;
-        total += n as u64;
-        tracing::info!("sales: +{n} (total {total})");
-        if n < BATCH as usize { break; }
-        hw.last_key = batch.next_key;
-    }
-    Ok(total)
-}
-
-/// Add one sale line into its `sales_daily` (branch, upc, date) bucket.
-///
-/// ADD semantics: each line contributes to the bucket. That is right for the
-/// incremental pull (each line is seen once) and it is why a re-pull must clear
-/// its window first — see `repull_sales_window`.
-async fn apply_sale(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    s: &crate::connector::LiveSaleLine,
-) -> anyhow::Result<()> {
-    // A sale line can reference a code the item master has no row for: AKPOS
-    // sells pseudo-items like MAN_DISCOUNT (a manual discount — negative
-    // revenue) alongside its barcodes. `sales_daily.upc` REFERENCES items(upc),
-    // so without this the insert fails and the whole batch is lost — real
-    // revenue dropped by a constraint. Stand up a flagged placeholder instead:
-    // non-stock and inactive, so it stays out of stock valuation and the item
-    // list, while the sale lands in every revenue figure.
-    let created = sqlx::query(
-        "INSERT INTO items (upc, source, description, non_stock, is_active) \
-         SELECT ?1, 'sales-only', '[sales-only] ' || ?1, 1, 0 \
-         WHERE NOT EXISTS (SELECT 1 FROM items WHERE upc = ?1)",
-    )
-    .bind(&s.upc)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    if created > 0 {
-        tracing::warn!(
-            "sales: '{}' is not in the item master — created a sales-only placeholder (non-stock, inactive)",
-            s.upc
-        );
-    }
-
-    let promo = if s.line_type == "S" { s.units } else { 0.0 };
-    let normal = if s.line_type == "N" { s.units } else { 0.0 };
-    sqlx::query(
-        "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, \
-                promo_units, normal_units, promo_price, cost_amount, line_margin) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-         ON CONFLICT(branch_id, upc, sale_date) DO UPDATE SET \
-           units = units + excluded.units, \
-           revenue = revenue + excluded.revenue, \
-           promo_units = promo_units + excluded.promo_units, \
-           normal_units = normal_units + excluded.normal_units, \
-           cost_amount = cost_amount + excluded.cost_amount, \
-           line_margin = line_margin + excluded.line_margin",
-    )
-    .bind(s.branch_id).bind(&s.upc).bind(&s.sale_date)
-    .bind(s.units).bind(s.revenue)
-    .bind(promo).bind(normal)
-    .bind(s.revenue / if s.units != 0.0 { s.units } else { 1.0 })
-    .bind(s.cost * s.units)
-    .bind(s.revenue - s.cost * s.units)
-    .execute(&mut **tx).await?;
-    Ok(())
-}
-
 /// Repair history: re-pull `sales_daily` for a date window, ignoring (and not
 /// advancing) the incremental high-water mark.
 ///
@@ -217,7 +138,7 @@ async fn apply_sale(
 /// revenue defect is still live on any instance that was seeded before the fix.
 /// The cursor cannot repair that; a bounded re-pull can.
 ///
-/// Driven by `TransLines` (see `Connector::pull_sales_window`), which recovers the
+/// Driven by `TransLines` (see `Connector::pull_ticket_lines`), which recovers the
 /// ~1.9% of lines the `ItemMovement` join drops.
 ///
 /// Chunked by week, and each chunk is pulled whole *before* anything is cleared,
@@ -327,21 +248,26 @@ pub async fn repull_with_cap<C: Connector + ?Sized>(
         for l in &lines.rows {
             insert_line(&mut tx, l).await?;
         }
+        tx.commit().await?;
+
+        // Price the chunk at our basis as it stood on each of its days *before*
+        // deriving the aggregate, because the aggregate's cost figure is now ours.
+        // The replay only loads deliveries up to this chunk's end, so pricing a chunk
+        // can never be moved by a later chunk's receipts.
+        let priced = crate::cost::replay_line_costs(pool, &fs, &ts).await?;
+
+        let mut tx = pool.begin().await?;
         derive_sales_daily(&mut tx, &fs, &ts).await?;
         tx.commit().await?;
         tracing::info!(
-            "repull: {fs}..{ts}: replaced {cleared} lines with {} lines / {} tickets",
+            "repull: {fs}..{ts}: replaced {cleared} lines with {} lines / {} tickets, \
+             priced {priced} at our cost basis",
             n,
             tickets.rows.len()
         );
         total += n as u64;
     }
 
-    // Price what was sold at our basis as it stood on the day of the sale. Cheap
-    // next to the pull, and it is what makes the lines worth carrying: a restatement
-    // with no "today's cost applied to old sales" caveat.
-    let priced = crate::cost::replay_line_costs(pool, from, to).await?;
-    tracing::info!("repull: priced {priced} sale lines at our own cost basis");
     Ok(total)
 }
 
@@ -447,9 +373,13 @@ async fn derive_sales_daily(
         .execute(&mut **tx)
         .await?;
 
+    // `cost_amount` is OUR basis, not the till's: that is the whole point of carrying
+    // the transactions. A line the replay has not priced yet keeps the till's figure
+    // (COALESCE) rather than dropping to zero and reporting phantom GP — the same rule
+    // as anywhere else: no usable data means the POS figure, never an invented one.
     sqlx::query(
         "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue, promo_units, \
-                normal_units, promo_price, cost_amount, line_margin) \
+                normal_units, promo_price, cost_amount, cost_till_amount, line_margin) \
          SELECT l.branch_id, l.upc, l.sale_date, \
                 SUM(l.quantity), \
                 SUM(l.price * l.quantity), \
@@ -457,8 +387,10 @@ async fn derive_sales_daily(
                 SUM(CASE WHEN l.line_type = 'N' THEN l.quantity ELSE 0 END), \
                 CASE WHEN SUM(l.quantity) <> 0 \
                      THEN SUM(l.price * l.quantity) / SUM(l.quantity) ELSE 0 END, \
+                SUM(COALESCE(l.cost_ours, l.cost_till) * l.quantity), \
                 SUM(l.cost_till * l.quantity), \
-                SUM(l.price * l.quantity) - SUM(l.cost_till * l.quantity) \
+                SUM(l.price * l.quantity) \
+                  - SUM(COALESCE(l.cost_ours, l.cost_till) * l.quantity) \
          FROM sales_lines l \
          JOIN sales_tickets t ON t.branch_id = l.branch_id AND t.trans_no = l.trans_no \
                               AND t.station = l.station \
