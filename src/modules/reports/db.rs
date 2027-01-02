@@ -1265,6 +1265,16 @@ pub async fn cost_coverage(pool: &SqlitePool, branch: i64) -> anyhow::Result<ser
     let total_value: f64 = by_source.iter().map(|(_, _, v)| *v).sum();
     let total_items: i64 = by_source.iter().map(|(_, n, _)| *n).sum();
 
+    // Corrections we hold for receipt lines. Reported with the basis so a locally
+    // amended receipt is never invisible — the whole reason this plan exists is
+    // that a cost basis nobody can see is a cost basis nobody can trust.
+    let corrections: Vec<(String, String)> = sqlx::query_as(
+        "SELECT entity_key, conflict_state FROM app_overrides \
+         WHERE entity_type = 'receipt_line' AND field = 'qty_unit_cost' ORDER BY entity_key",
+    )
+    .fetch_all(pool)
+    .await?;
+
     Ok(serde_json::json!({
         "branch": branch,
         "total_items": total_items,
@@ -1274,6 +1284,12 @@ pub async fn cost_coverage(pool: &SqlitePool, branch: i64) -> anyhow::Result<ser
             "items": items,
             "value": value,
             "value_pct": if total_value > 0.0 { value / total_value * 100.0 } else { 0.0 },
+        })).collect::<Vec<_>>(),
+        "corrections_count": corrections.len(),
+        "corrections_drifted": corrections.iter().filter(|(_, s)| s != "clean").count(),
+        "corrections": corrections.iter().map(|(key, state)| serde_json::json!({
+            "key": key,
+            "state": state,
         })).collect::<Vec<_>>(),
         "worst_master_disagreements": disagreements.iter().map(
             |(upc, description, soh, our_cost, master_cost, delta_value)| serde_json::json!({

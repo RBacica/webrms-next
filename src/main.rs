@@ -44,6 +44,40 @@ enum Commands {
         #[arg(long, default_value = "new-hos")]
         source: String,
     },
+    /// Hold, list or remove a correction to a receipt line's quantity/unit cost.
+    ///
+    /// Infinity has no facility to amend a goods-in receipt, so a wrongly-keyed one
+    /// cannot be fixed at the source. The correction is held here instead — stored,
+    /// never written over the pulled data — and used whenever the cost engine
+    /// builds its layers. It stops applying by itself if the receipt line ever
+    /// changes, so it cannot double-correct a receipt Infinity has since fixed.
+    CostCorrect {
+        /// List the corrections held, with their state (clean | external_edit).
+        #[arg(long)]
+        list: bool,
+        /// Remove one, e.g. --remove 8001110016303|3430
+        #[arg(long)]
+        remove: Option<String>,
+        /// Receipt id the line belongs to.
+        #[arg(long)]
+        receipt: Option<i64>,
+        /// UPC of the line within that receipt.
+        #[arg(long)]
+        upc: Option<String>,
+        /// The line's current value, e.g. 6@96.50 — the correction applies only
+        /// while the receipt still reads this.
+        #[arg(long)]
+        from: Option<String>,
+        /// The corrected value, e.g. 12@48.25.
+        #[arg(long)]
+        to: Option<String>,
+        /// Why this correction exists (stored with it).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Who made it (recorded as updated_by).
+        #[arg(long, default_value = "cli")]
+        by: String,
+    },
     /// Diagnostics: DB integrity, connector reachability, sync lag (B3).
     Doctor,
     /// Backup data.db (VACUUM INTO) with keep-N retention (B2/O-9).
@@ -76,6 +110,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Service { action } => service(action).await,
         Commands::Seed { source } => seed(&source).await,
         Commands::Repull { from, to, source } => repull(&from, &to, &source).await,
+        Commands::CostCorrect { list, remove, receipt, upc, from, to, reason, by } => {
+            cost_correct(list, remove.as_deref(), receipt, upc.as_deref(), from.as_deref(), to.as_deref(), reason.as_deref(), &by).await
+        }
         Commands::Doctor => {
             init_tracing();
             let (cfg, _) = AppConfig::load()?;
@@ -433,6 +470,147 @@ async fn service(action: ServiceAction) -> anyhow::Result<()> {
 }
 
 /// Full connector seed: pull a live AKPOS system into the local DB (resumable).
+/// `cost-correct` — hold a correction to a receipt line, or inspect what is held.
+#[allow(clippy::too_many_arguments)]
+async fn cost_correct(
+    list: bool,
+    remove: Option<&str>,
+    receipt: Option<i64>,
+    upc: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    reason: Option<&str>,
+    by: &str,
+) -> anyhow::Result<()> {
+    init_tracing();
+    let (cfg, _) = AppConfig::load()?;
+    let data_dir = cfg.data_dir_abs();
+    std::fs::create_dir_all(&data_dir)?;
+    let pool = webrms_next::db::init_pool(&data_dir).await?;
+
+    if list {
+        let rows = webrms_next::cost::load_corrections(&pool).await?;
+        if rows.is_empty() {
+            println!("no cost corrections held");
+            return Ok(());
+        }
+        println!("{:<26} {:>18} {:>18}  {:<14} {}", "upc|receipt", "source reads", "corrected to", "state", "reason");
+        for (c, state) in rows {
+            println!(
+                "{:<26} {:>18} {:>18}  {:<14} {}",
+                c.key(),
+                format!("{}@{}", c.expect_qty, c.expect_cost),
+                format!("{}@{}", c.qty, c.unit_cost),
+                state,
+                c.reason
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(key) = remove {
+        let n = sqlx::query(
+            "DELETE FROM app_overrides WHERE entity_type = 'receipt_line' \
+             AND field = 'qty_unit_cost' AND entity_key = ?1",
+        )
+        .bind(key)
+        .execute(&pool)
+        .await?
+        .rows_affected();
+        println!(
+            "{}",
+            if n > 0 { format!("✓ removed correction {key}") } else { format!("no correction held for {key}") }
+        );
+        let written = webrms_next::cost::recompute_item_cost(&pool).await?;
+        println!("  item_cost recomputed ({written} rows)");
+        return Ok(());
+    }
+
+    let (receipt, upc, from, to) = match (receipt, upc, from, to) {
+        (Some(r), Some(u), Some(f), Some(t)) => (r, u, f, t),
+        _ => anyhow::bail!(
+            "pass --list, --remove <upc|receipt>, or --receipt <id> --upc <upc> --from <qty>@<cost> --to <qty>@<cost>"
+        ),
+    };
+    let (expect_qty, expect_cost) = parse_qty_cost(from)?;
+    let (qty, unit_cost) = parse_qty_cost(to)?;
+
+    // The correction only means anything while the receipt still reads what we say
+    // it reads; refusing otherwise keeps it from being written against a ghost.
+    let actual: Option<(f64, f64)> = sqlx::query_as(
+        "SELECT rl.quantity, COALESCE(rl.unit_cost, 0) FROM receipt_lines rl \
+         WHERE rl.receipt_id = ?1 AND rl.upc = ?2",
+    )
+    .bind(receipt)
+    .bind(upc)
+    .fetch_optional(&pool)
+    .await?;
+    let Some((aq, ac)) = actual else {
+        anyhow::bail!("receipt {receipt} has no line for upc {upc} — nothing to correct");
+    };
+    if (aq - expect_qty).abs() > 1e-6 || (ac - expect_cost).abs() > 1e-6 {
+        anyhow::bail!(
+            "receipt {receipt} line {upc} reads {aq}@{ac}, not {expect_qty}@{expect_cost} — refusing to hold a correction against a value that is not there"
+        );
+    }
+
+    let corr = webrms_next::cost::Correction {
+        upc: upc.to_string(),
+        receipt_id: receipt,
+        expect_qty,
+        expect_cost,
+        qty,
+        unit_cost,
+        reason: reason.unwrap_or("").to_string(),
+    };
+    sqlx::query(
+        "INSERT INTO app_overrides (entity_type, entity_key, field, value, conflict_state, updated_at, updated_by) \
+         VALUES ('receipt_line', ?1, 'qty_unit_cost', ?2, 'clean', datetime('now'), ?3) \
+         ON CONFLICT(entity_type, entity_key, field) DO UPDATE SET \
+           value = excluded.value, conflict_state = 'clean', \
+           updated_at = datetime('now'), updated_by = excluded.updated_by",
+    )
+    .bind(corr.key())
+    .bind(corr.value_json().to_string())
+    .bind(by)
+    .execute(&pool)
+    .await?;
+    println!(
+        "✓ correction held: {} now reads {}@{} (source: {})",
+        corr.key(),
+        qty,
+        unit_cost,
+        from
+    );
+
+    let written = webrms_next::cost::recompute_item_cost(&pool).await?;
+    println!("  item_cost recomputed ({written} rows)");
+
+    let rows: Vec<(i64, f64, String, f64)> = sqlx::query_as(
+        "SELECT branch_id, ROUND(unit_cost, 4), source, ROUND(soh, 1) FROM item_cost \
+         WHERE upc = ?1 ORDER BY branch_id",
+    )
+    .bind(&corr.upc)
+    .fetch_all(&pool)
+    .await?;
+    for (b, cost, src, soh) in rows {
+        let label = if b == 0 { "GROUP ".to_string() } else { format!("branch {b:>2}") };
+        println!("  {label} cost {cost:>9.4}  {src:6}  soh {soh:>8.1}");
+    }
+    Ok(())
+}
+
+/// Parse `6@96.50` into `(quantity, unit cost)`.
+fn parse_qty_cost(s: &str) -> anyhow::Result<(f64, f64)> {
+    let (q, c) = s
+        .split_once('@')
+        .ok_or_else(|| anyhow::anyhow!("expected <qty>@<unit cost>, got '{s}'"))?;
+    Ok((
+        q.trim().parse().map_err(|_| anyhow::anyhow!("bad quantity '{q}'"))?,
+        c.trim().parse().map_err(|_| anyhow::anyhow!("bad unit cost '{c}'"))?,
+    ))
+}
+
 /// `repull` — bounded repair of `sales_daily` for a date window.
 async fn repull(from: &str, to: &str, source: &str) -> anyhow::Result<()> {
     init_tracing();

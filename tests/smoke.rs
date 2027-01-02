@@ -1857,3 +1857,110 @@ async fn report_windows_include_the_to_date() {
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(body.contains("\"goods_in\":75.0"), "receipt on the to_date: {body}");
 }
+
+#[tokio::test]
+async fn a_receipt_cost_correction_is_used_and_stands_down_if_the_source_changes() {
+    // Infinity cannot amend a goods-in receipt, so the correction is held here and
+    // applied when the layers are built. Real case: Disaronno at Bethlehem SH2,
+    // receipt 3430, keyed 6 @ 96.50 for a 12 @ 48.25 delivery (same money).
+    let (app, _tmp) = seed_app_with(|pool| {
+        Box::pin(async move {
+            seed_promo_data(&pool).await;
+            sqlx::query(
+                "INSERT INTO stock_current (branch_id, upc, qty, as_of, source) \
+                 VALUES (2, '5010677014205', 6.0, '2027-01-01', 'seed')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) \
+                 VALUES (3430, 2, 3430, 1, 'G', 579.00, '2026-12-18 10:00:00')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) \
+                 VALUES (3430, '5010677014205', 6.0, 96.50, 579.00)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            webrms_next::cost::recompute_item_cost(&pool).await.unwrap();
+            let before: f64 = sqlx::query_scalar(
+                "SELECT unit_cost FROM item_cost WHERE upc = '5010677014205' AND branch_id = 2",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!((before - 96.50).abs() < 1e-6, "as keyed at the till, got {before}");
+
+            // hold the correction
+            let corr = webrms_next::cost::Correction {
+                upc: "5010677014205".into(),
+                receipt_id: 3430,
+                expect_qty: 6.0,
+                expect_cost: 96.50,
+                qty: 12.0,
+                unit_cost: 48.25,
+                reason: "keyed 6 @ 96.50 for a 12 @ 48.25 delivery".into(),
+            };
+            sqlx::query(
+                "INSERT INTO app_overrides (entity_type, entity_key, field, value, conflict_state, updated_by) \
+                 VALUES ('receipt_line', ?1, 'qty_unit_cost', ?2, 'clean', 'test')",
+            )
+            .bind(corr.key())
+            .bind(corr.value_json().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            webrms_next::cost::recompute_item_cost(&pool).await.unwrap();
+            let (after, src): (f64, String) = sqlx::query_as(
+                "SELECT unit_cost, source FROM item_cost WHERE upc = '5010677014205' AND branch_id = 2",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!((after - 48.25).abs() < 1e-6, "corrected branch cost, got {after}");
+            assert_eq!(src, "fifo", "the corrected layer covers the on-hand quantity");
+
+            let group: f64 = sqlx::query_scalar(
+                "SELECT unit_cost FROM item_cost WHERE upc = '5010677014205' AND branch_id = 0",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!((group - 48.25).abs() < 1e-6, "group cost follows, got {group}");
+
+            // the receipt is now right at the source (12 @ 48.25): our correction must
+            // stand down rather than compound, and must say so
+            sqlx::query(
+                "UPDATE receipt_lines SET quantity = 12.0, unit_cost = 48.25 WHERE receipt_id = 3430",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            webrms_next::cost::recompute_item_cost(&pool).await.unwrap();
+
+            let fixed: f64 = sqlx::query_scalar(
+                "SELECT unit_cost FROM item_cost WHERE upc = '5010677014205' AND branch_id = 2",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!((fixed - 48.25).abs() < 1e-6, "still 48.25, from the source, got {fixed}");
+            let state: String = sqlx::query_scalar(
+                "SELECT conflict_state FROM app_overrides WHERE entity_key = '5010677014205|3430'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(state, "external_edit", "a stale correction must be flagged, not applied");
+        })
+    })
+    .await;
+    let _ = app;
+}

@@ -27,6 +27,8 @@ export async function costBasis(API) {
       master_items: items("master"),
       unreceipted_items: items("blend") + items("master"),
       total_value: c.total_value || 0,
+      corrected: c.corrections_count || 0,
+      corrected_drifted: c.corrections_drifted || 0,
     };
     cache = { at: now, value };
     return value;
@@ -47,6 +49,15 @@ export async function costBasis(API) {
  * margin is the exact confusion this line exists to prevent. The share is the
  * point; the valuation is already on screen.
  */
+export function correctionNote(c) {
+  if (!c || !c.corrected) return "";
+  const n = c.corrected === 1 ? "1 corrected receipt" : `${c.corrected} corrected receipts`;
+  const bad = c.corrected_drifted
+    ? ` · <strong>${c.corrected_drifted} needs review</strong>`
+    : "";
+  return ` · ${n}${bad}`;
+}
+
 export async function costBasisLine(API) {
   const b = await costBasis(API);
   if (!b) return "";
@@ -54,6 +65,8 @@ export async function costBasisLine(API) {
     `<div class="cost-basis">Cost basis: receipted layers ` +
     `<b>${b.receipted_pct.toFixed(1)}%</b> of stock value` +
     ` · POS master fallback ${b.master_pct.toFixed(1)}%` +
-    ` (${b.unreceipted_items} items with no usable receipt layer)</div>`
+    ` (${b.unreceipted_items} items without a supplier receipt)` +
+    correctionNote(b) +
+    `</div>`
   );
 }
