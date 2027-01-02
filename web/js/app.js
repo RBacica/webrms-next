@@ -35,7 +35,7 @@ let SERVER = { mode: "standalone", branch: null, author: false };
 let currentView = "overview";
 // Bump APP_VER on every web/ deploy — it versions the dynamic view imports so
 // a browser can never run a stale cached view module against new HTML.
-const APP_VER = 29;
+const APP_VER = 31;
 
 async function loadMeta() {
   try {
@@ -56,37 +56,86 @@ async function loadMeta() {
   refreshSyncStatus();
 }
 
-async function refreshSyncStatus() {
+// ── status bar ───────────────────────────────────────────────────────────────
+// The pill has its own clock. It used to render only when a view was routed to, so
+// "poll 3s ago" sat frozen at 3s until you clicked something, and a connector that
+// died a minute after you loaded the page stayed green until a refresh. Two timers
+// instead: the figure is aged locally every second (free, no request), and the
+// health endpoint is re-read every 10 (a local SQLite read — the endpoint does not
+// touch the till).
+const HEALTH_POLL_MS = 10_000;
+// The last reading, with the wall clock it was taken at: the age is recomputed from
+// this each second rather than re-fetched each second.
+let lastHealth = null;
+let healthError = false;
+let healthTimer = null;
+let ageTimer = null;
+
+function renderSyncStatus() {
   const el = document.getElementById("sync-status");
-  try {
-    const h = await API.get("/api/health");
-    let txt = "";
-    // connector freshness
-    if (h.connector === "ok") txt = `connector ok`;
-    else if (h.connector === "error") txt = `connector ERROR`;
-    else txt = `connector off`;
-    if (h.connector_age_secs !== null && h.connector_age_secs !== undefined && h.connector !== "disabled") {
-      const a = h.connector_age_secs;
-      const s = a < 90 ? `${a}s` : a < 5400 ? `${Math.round(a / 60)}m` : `${Math.round(a / 3600)}h`;
-      txt += ` · poll ${s} ago`;
-    }
-    // replication lag (sync clients)
-    if (h.replication && h.replication.role === "client") {
-      const lag = h.replication.lag_minutes;
-      if (lag === null) txt += ` · repl: never`;
-      else if (lag < 1) txt += ` · repl <1m`;
-      else if (lag < 60) txt += ` · repl ${lag}m`;
-      else txt += ` · repl ${Math.round(lag / 60)}h`;
-    }
-    el.className = "chip " + (txt.includes("ERROR") ? "bad" : txt.includes("off") ? "warn" : "ok");
-    el.textContent = txt;
-    // fallback engagement gets its own chip rather than hiding in the text
-    const fb = document.getElementById("fallback-status");
-    if (fb) fb.hidden = !(h.fallback && h.fallback.engaged);
-  } catch {
+  if (!el) return;
+  // The server-not-answering case wins over the aged reading: it is the more
+  // important fact, and the 1s tick must not paint a stale age over it.
+  if (healthError) {
+    el.textContent = "sync: unreachable";
+    el.className = "chip warn";
+    return;
+  }
+  if (!lastHealth) {
     el.textContent = "sync: ?";
     el.className = "chip warn";
+    return;
   }
+  const h = lastHealth.data;
+  let txt = h.connector === "ok" ? "connector ok"
+    : h.connector === "error" ? "connector ERROR"
+    : "connector off";
+  // Freshness, aged locally so the seconds actually move between fetches.
+  if (h.connector_age_secs !== null && h.connector_age_secs !== undefined && h.connector !== "disabled") {
+    const a = Math.max(0, Math.round(h.connector_age_secs + (Date.now() - lastHealth.at) / 1000));
+    const s = a < 90 ? `${a}s` : a < 5400 ? `${Math.round(a / 60)}m` : `${Math.round(a / 3600)}h`;
+    txt += ` · poll ${s} ago`;
+  }
+  // replication lag (sync clients)
+  if (h.replication && h.replication.role === "client") {
+    const lag = h.replication.lag_minutes;
+    if (lag === null) txt += ` · repl: never`;
+    else if (lag < 1) txt += ` · repl <1m`;
+    else if (lag < 60) txt += ` · repl ${lag}m`;
+    else txt += ` · repl ${Math.round(lag / 60)}h`;
+  }
+  el.className = "chip " + (txt.includes("ERROR") ? "bad" : txt.includes("off") ? "warn" : "ok");
+  el.textContent = txt;
+  // fallback engagement gets its own chip rather than hiding in the text
+  const fb = document.getElementById("fallback-status");
+  if (fb) fb.hidden = !(h.fallback && h.fallback.engaged);
+}
+
+async function refreshSyncStatus() {
+  try {
+    lastHealth = { data: await API.get("/api/health"), at: Date.now() };
+    healthError = false;
+  } catch {
+    // The dashboard's own server is not answering. Say so rather than ageing the
+    // last reading as if it were current — but keep that reading, so the next
+    // successful fetch restores the display without a reload.
+    healthError = true;
+  }
+  renderSyncStatus();
+}
+
+/// Start the two timers. Idempotent — route() refreshes on every navigation, which
+/// must not stack another pair of intervals each time.
+function startStatusClock() {
+  if (healthTimer) return;
+  // The fetch is skipped while the tab is hidden — nobody is looking, and a browser
+  // throttles background timers anyway. The re-render is *not* gated: it is a text
+  // write, and leaving it running means the age is already correct the instant the
+  // tab is looked at again rather than one tick behind.
+  healthTimer = setInterval(() => { if (!document.hidden) refreshSyncStatus(); }, HEALTH_POLL_MS);
+  ageTimer = setInterval(renderSyncStatus, 1000);
+  // Coming back to the tab should show the truth immediately, not up to 10s old.
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshSyncStatus(); });
 }
 
 function nav() {
@@ -146,4 +195,5 @@ window.addEventListener("hashchange", route);
   }
   await loadMeta();
   route();
+  startStatusClock();
 })();
