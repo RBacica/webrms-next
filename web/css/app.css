@@ -271,6 +271,14 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   font-weight: 600;
 }
 
+/* The best figure in a column. Marks a reading, not a verdict — the number is
+   unchanged and still printed in full, this only says "nothing on screen is
+   higher". Ties all carry it. */
+.cell-best {
+  color: var(--green);
+  font-weight: 600;
+}
+
 /* theme toggle (segmented control in the top bar) */
 .theme-toggle {
   display: inline-flex;

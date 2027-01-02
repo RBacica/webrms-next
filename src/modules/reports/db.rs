@@ -1178,6 +1178,9 @@ pub struct BranchRank {
     pub cost_till: f64,
     /// Gross profit %, GST-exclusive (gross/1.15 − cost). None when no sales.
     pub gp_pct: Option<f64>,
+    /// The same gross profit in dollars — the figure `gp_pct` is a percentage of,
+    /// so a store's ranking on GP% can be read against what it is worth in cash.
+    pub gp_amt: f64,
     pub units: f64,
     /// None when the branch has no sales_hourly rows (never a false zero).
     pub txns: Option<i64>,
@@ -1370,8 +1373,9 @@ pub async fn branch_ranking(
         .map(|t| {
             let gross_excl_gst = t.gross / 1.15;
             let prev_gross = prev_by_branch.get(&t.branch_id).copied().unwrap_or(0.0);
+            let gp_amt = gross_excl_gst - t.cost;
             let gp_pct = if gross_excl_gst > 0.0 {
-                Some(round2((gross_excl_gst - t.cost) / gross_excl_gst * 100.0))
+                Some(round2(gp_amt / gross_excl_gst * 100.0))
             } else {
                 None
             };
@@ -1393,6 +1397,7 @@ pub async fn branch_ranking(
                 cost: round2(t.cost),
                 cost_till: round2(t.cost_till),
                 gp_pct,
+                gp_amt: round2(gp_amt),
                 units: t.units,
                 txns,
                 sale_days: t.sale_days,

@@ -263,12 +263,32 @@ export async function render(el, { API, SERVER }) {
 
     lastData = {
       title: "branch-ranking",
-      head: ["Rank", "Branch", "Store", "Gross", "GpPct", "Txns", "AvgSale", "Units", "ChangePct", "LastSale"],
-      rows: rows.map((r, i) => [i + 1, r.branch_id, r.name, r.gross_total, r.gp_pct ?? "", r.txns ?? "", r.avg_sale ?? "", r.units, r.change_pct ?? "", r.last_sale_date ?? ""]),
+      head: ["Rank", "Branch", "Store", "Gross", "GpAmt", "GpPct", "Txns", "AvgSale", "Units", "ChangePct", "LastSale"],
+      rows: rows.map((r, i) => [i + 1, r.branch_id, r.name, r.gross_total, r.gp_amt ?? "", r.gp_pct ?? "", r.txns ?? "", r.avg_sale ?? "", r.units, r.change_pct ?? "", r.last_sale_date ?? ""]),
     };
 
+    // The best in each column, for the green highlight. A reading aid, not a verdict:
+    // ties all share it, a blank cell is never a winner, and a column whose best is
+    // zero gets nothing — the head-office row has no sales and must not take a column
+    // by being empty. The match is on the same rounded figures the cells display.
+    const BEST = [
+      ["gross", (r) => r.gross_total],
+      ["gp_amt", (r) => r.gp_amt],
+      ["gp_pct", (r) => r.gp_pct],
+      ["txns", (r) => r.txns],
+      ["avg_sale", (r) => r.avg_sale],
+      ["units", (r) => r.units],
+    ];
+    const maxima = {};
+    for (const [k, get] of BEST) {
+      const vals = rows.map(get).filter((v) => typeof v === "number" && isFinite(v) && v > 0);
+      maxima[k] = vals.length ? Math.max(...vals) : null;
+    }
+    const bestCell = (k, v) =>
+      maxima[k] != null && typeof v === "number" && Math.abs(v - maxima[k]) < 1e-9 ? " cell-best" : "";
+
     const table = rows.length
-      ? tbl(["#", "Store", "Gross $", "GP%", "Sales", "Avg sale", "Units", "vs prev", "Last sale"],
+      ? tbl(["#", "Store", "Gross $", "GP $", "GP%", "Sales", "Avg sale", "Units", "vs prev", "Last sale"],
         rows.map((r, i) => {
           const bar = Math.round((r.gross_total || 0) / max * 100);
           const chg = r.change_pct == null
@@ -281,11 +301,12 @@ export async function render(el, { API, SERVER }) {
           return `<tr>
             <td class="num">${rankCell}</td>
             <td>${esc(r.name)}<div class="muted">${esc(r.short_name || "")} · branch ${r.branch_id}</div></td>
-            <td class="num">${fmt$(r.gross_total)}<div style="background:var(--accent);height:3px;width:${bar}%;border-radius:2px;margin-top:3px"></div></td>
-            <td class="num">${r.gp_pct == null ? "—" : r.gp_pct.toFixed(1) + "%"}</td>
-            <td class="num">${r.txns == null ? '<span class="muted">—</span>' : r.txns}</td>
-            <td class="num">${r.avg_sale == null ? '<span class="muted">—</span>' : fmt$(r.avg_sale)}</td>
-            <td class="num">${r.units}</td>
+            <td class="num${bestCell("gross", r.gross_total)}">${fmt$(r.gross_total)}<div style="background:var(--accent);height:3px;width:${bar}%;border-radius:2px;margin-top:3px"></div></td>
+            <td class="num${bestCell("gp_amt", r.gp_amt)}">${fmt$(r.gp_amt)}</td>
+            <td class="num${bestCell("gp_pct", r.gp_pct)}">${r.gp_pct == null ? "—" : r.gp_pct.toFixed(1) + "%"}</td>
+            <td class="num${bestCell("txns", r.txns)}">${r.txns == null ? '<span class="muted">—</span>' : r.txns}</td>
+            <td class="num${bestCell("avg_sale", r.avg_sale)}">${r.avg_sale == null ? '<span class="muted">—</span>' : fmt$(r.avg_sale)}</td>
+            <td class="num${bestCell("units", r.units)}">${r.units}</td>
             <td class="num">${chg}</td>
             <td class="num${stale ? " bad" : ""}">${r.last_sale_date ? longDate(r.last_sale_date) : "never"}</td>
           </tr>`;
