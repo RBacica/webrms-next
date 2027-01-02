@@ -14,11 +14,77 @@ type TcpStreamCompat = Compat<TcpStream>;
 
 pub struct HosConnector {
     conn_string: String,
+    /// The live session, reused by every query.
+    ///
+    /// Every query used to open its own connection: a TCP connect and a TLS
+    /// handshake each time, measured at 0.3-0.8s per query — nine branches of stock
+    /// pull is nine handshakes, about 12 seconds, of which almost nothing is data.
+    /// The poll paid that every tick. The session is kept here instead and handed
+    /// out under a lock, so the cost is paid once per connection rather than once
+    /// per query.
+    ///
+    /// `None` means no session yet, or the last one was found dead — see `Session`.
+    sess: tokio::sync::Mutex<Option<Client<TcpStreamCompat>>>,
+}
+
+/// A borrowed session, valid for one section of work.
+///
+/// Derefs to the tiberius client, so a call site reads exactly as it did when it
+/// owned one (`query_rows(&mut client, sql)`). If a query fails the session is
+/// marked dead and dropped on the way out, so the next caller reconnects instead of
+/// handing a broken connection to every query that follows. That distinction is the
+/// whole difference between a blip and a connector that stays broken until restart.
+pub struct Session<'a> {
+    guard: tokio::sync::MutexGuard<'a, Option<Client<TcpStreamCompat>>>,
+    dead: bool,
+}
+
+impl std::ops::Deref for Session<'_> {
+    type Target = Client<TcpStreamCompat>;
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("a live session by construction")
+    }
+}
+
+impl std::ops::DerefMut for Session<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("a live session by construction")
+    }
+}
+
+impl Session<'_> {
+    /// Mark the session unusable: dropped when this borrow ends, so the next caller
+    /// builds a fresh one.
+    pub fn poison(&mut self) {
+        self.dead = true;
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if self.dead {
+            *self.guard = None;
+        }
+    }
 }
 
 impl HosConnector {
     pub fn new(conn_string: String) -> Self {
-        Self { conn_string }
+        Self { conn_string, sess: tokio::sync::Mutex::new(None) }
+    }
+
+    /// The shared session, connected on first use.
+    ///
+    /// Queries serialise on this lock rather than racing. The poll was already
+    /// serial, and a queue behind one session is far cheaper than a handshake per
+    /// query — if the connector is ever asked to do real work in parallel, this is
+    /// the line to revisit.
+    async fn session(&self) -> anyhow::Result<Session<'_>> {
+        let mut guard = self.sess.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connect().await?);
+        }
+        Ok(Session { guard, dead: false })
     }
 
     async fn connect(&self) -> anyhow::Result<Client<TcpStreamCompat>> {
@@ -70,17 +136,41 @@ pub fn parse_conn_string(s: &str) -> anyhow::Result<(Config, String)> {
     Ok((cfg, format!("{host}:{port}")))
 }
 
-async fn query_rows(client: &mut Client<TcpStreamCompat>, sql: &str) -> anyhow::Result<Vec<tiberius::Row>> {
-    let stream = client.query(sql, &[]).await?;
-    let mut rows = Vec::new();
-    let mut stream = stream.into_row_stream();
-    while let Some(row) = stream.next().await {
-        rows.push(row?);
+/// Run a query on the borrowed session. Any failure marks the session dead — a
+/// syntax error would also poison it, which costs one reconnect on a code path that
+/// is already returning an error, and buys never serving a broken session.
+async fn query_rows(client: &mut Session<'_>, sql: &str) -> anyhow::Result<Vec<tiberius::Row>> {
+    let mut rows: Vec<tiberius::Row> = Vec::new();
+    let mut failed: Option<anyhow::Error> = None;
+    // The stream borrows the session, so the error is carried out of this block and
+    // the session marked dead after the borrow ends rather than inside it.
+    {
+        match client.query(sql, &[]).await {
+            Ok(query) => {
+                let mut stream = query.into_row_stream();
+                while let Some(row) = stream.next().await {
+                    match row {
+                        Ok(r) => rows.push(r),
+                        Err(e) => {
+                            failed = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => failed = Some(e.into()),
+        }
     }
-    Ok(rows)
+    match failed {
+        Some(e) => {
+            client.poison();
+            Err(e)
+        }
+        None => Ok(rows),
+    }
 }
 
-async fn query_string(client: &mut Client<TcpStreamCompat>, sql: &str) -> anyhow::Result<String> {
+async fn query_string(client: &mut Session<'_>, sql: &str) -> anyhow::Result<String> {
     let rows = query_rows(client, sql).await?;
     Ok(rows.first().map(|r| gstr(r, 0)).unwrap_or_default())
 }
@@ -143,7 +233,7 @@ fn sql_list(items: &[String]) -> String {
 #[async_trait::async_trait]
 impl Connector for HosConnector {
     async fn probe(&self) -> anyhow::Result<ProbeInfo> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let engine = query_string(&mut client, "SELECT TOP 1 Value FROM Config WHERE ID = 6").await
             .unwrap_or_else(|_| "Standard".to_string());
         let branch_ids: Vec<i32> = query_rows(&mut client, "SELECT CAST(ID AS INT) FROM Branches ORDER BY ID").await?
@@ -152,7 +242,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_branches(&self) -> anyhow::Result<Vec<LiveBranch>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let rows = query_rows(&mut client,
             "SELECT CAST(ID AS INT), IsHO, Name, HostName, Address1, City, State, PostCode, Country, Phone1, TaxNumber \
              FROM Branches ORDER BY ID").await?;
@@ -172,7 +262,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_departments(&self) -> anyhow::Result<Vec<LiveDepartment>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let rows = query_rows(&mut client,
             "SELECT CAST(ID AS INT), Description, CAST(TargetMargin AS FLOAT) FROM Departments ORDER BY ID").await?;
         Ok(rows.iter().map(|r| LiveDepartment {
@@ -183,7 +273,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_suppliers(&self) -> anyhow::Result<Vec<LiveSupplier>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let rows = query_rows(&mut client,
             "SELECT Code, LastName, FirstName, CAST(DiscGroup AS INT), CAST(DiscPercent AS FLOAT), CAST(DiscDays AS INT) \
              FROM Customers WHERE CustType='R' AND (InActive = 0 OR InActive IS NULL) ORDER BY Code").await?;
@@ -198,7 +288,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_items(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveItem>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         // Two keyset modes:
         //  - hw = "UPC:<upc>"   → full-catalog seed: page by UPC (indexed PK, linear)
         //  - hw = "ts|upc"      → incremental poll: page by (Updated, UPC)
@@ -283,7 +373,7 @@ impl Connector for HosConnector {
 
     async fn pull_barcodes(&self, upcs: &[String]) -> anyhow::Result<Vec<LiveBarcode>> {
         if upcs.is_empty() { return Ok(vec![]); }
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let sql = format!("SELECT UPC, Barcode FROM ItemBarCodes WHERE UPC IN ({})", sql_list(upcs));
         let rows = query_rows(&mut client, &sql).await?;
         Ok(rows.iter().map(|r| LiveBarcode {
@@ -293,7 +383,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_stock(&self, branch_id: i32) -> anyhow::Result<Vec<LiveStock>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let sql = format!(
             "SELECT mv.UPC, CAST(mv.QtyOnHand + mv.Quantity AS FLOAT) AS Qty, CONVERT(varchar(23), mv.Logged, 121) AS AsOf \
              FROM ItemMovement mv \
@@ -309,7 +399,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_payments(&self, branch_id: i32, since: &str) -> anyhow::Result<Vec<LivePayment>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let since_clause = if since.is_empty() {
             String::new()
         } else {
@@ -341,7 +431,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_hourly(&self, branch_id: i32, since: &str) -> anyhow::Result<Vec<LiveHourly>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let since_clause = if since.is_empty() {
             String::new()
         } else {
@@ -372,7 +462,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_basket(&self, branch_id: i32, since: &str) -> anyhow::Result<LiveBasket> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let since_clause = if since.is_empty() {
             String::new()
         } else {
@@ -457,7 +547,7 @@ impl Connector for HosConnector {
     ) -> anyhow::Result<PullResult<LiveTicket>> {
         let from = canonical_date(from)?;
         let to = canonical_date(to)?;
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let sql = format!(
             "SELECT TOP {limit} CAST(Branch AS INT), CAST(TransNo AS VARCHAR(20)), CAST(Station AS INT), \
                     CONVERT(varchar(19), Logged, 120), CONVERT(varchar(19), LoggedUTC, 120), \
@@ -504,7 +594,7 @@ impl Connector for HosConnector {
     ) -> anyhow::Result<PullResult<LiveTicketLine>> {
         let from = canonical_date(from)?;
         let to = canonical_date(to)?;
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let sql = format!(
             "SELECT TOP {limit} CAST(tl.Branch AS INT), CAST(tl.TransNo AS VARCHAR(20)), CAST(tl.Station AS INT), \
                     CAST(tl.Line AS INT), tl.UPC, tl.LineType, \
@@ -541,7 +631,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_receipts(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveReceipt>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let since: i64 = hw.last_key.as_deref().unwrap_or("0").parse().unwrap_or(0);
         let sql = format!(
             "SELECT TOP {limit} sh.ID, CAST(sh.Branch AS INT), CAST(sh.TransNo AS INT), CAST(sh.Station AS INT), sh.TransType, \
@@ -592,7 +682,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_ap(&self, hw: &HighWater, limit: i64) -> anyhow::Result<PullResult<LiveApInvoice>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let since: i64 = hw.last_key.as_deref().unwrap_or("0").parse().unwrap_or(0);
         let sql = format!(
             "SELECT TOP {limit} ID, CAST(Branch AS INT), SupplierCode, InvoiceNumber, Description, \
@@ -631,7 +721,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_promos(&self) -> anyhow::Result<Vec<LivePromoRule>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let engine = query_string(&mut client, "SELECT TOP 1 Value FROM Config WHERE ID = 6").await
             .unwrap_or_else(|_| "Standard".to_string());
         if engine.trim().eq_ignore_ascii_case("Rules_Based") {
@@ -680,7 +770,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_pricing_groups(&self) -> anyhow::Result<Vec<LivePricingGroup>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let rows = query_rows(&mut client,
             "SELECT GroupID, ISNULL(Description, ''), ISNULL(DataKey, ''), ISNULL(Type, ''), ISNULL(InActive, 0) \
              FROM PricingGroup WHERE ISNULL(InActive, 0) = 0 AND ISNULL(DataKey, '') <> ''").await?;
@@ -694,7 +784,7 @@ impl Connector for HosConnector {
     }
 
     async fn pull_pricing_sets(&self) -> anyhow::Result<Vec<LivePricingSet>> {
-        let mut client = self.connect().await?;
+        let mut client = self.session().await?;
         let rows = query_rows(&mut client,
             "SELECT SetID, SetLine, GroupID, CAST(MinQuantity AS FLOAT), CAST(MaxQuantity AS FLOAT) \
              FROM PricingProductSet ORDER BY SetID, SetLine").await?;
