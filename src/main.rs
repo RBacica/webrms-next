@@ -523,6 +523,11 @@ async fn cost_correct(
         );
         let written = webrms_next::cost::recompute_item_cost(&pool).await?;
         println!("  item_cost recomputed ({written} rows)");
+        // show the effect, so a removal is verified by reading a cost rather than
+        // by trusting that the row went away
+        if let Some(upc) = key.split('|').next() {
+            print_item_cost(&pool, upc).await?;
+        }
         return Ok(());
     }
 
@@ -586,12 +591,17 @@ async fn cost_correct(
     let written = webrms_next::cost::recompute_item_cost(&pool).await?;
     println!("  item_cost recomputed ({written} rows)");
 
+    print_item_cost(&pool, &corr.upc).await
+}
+
+/// Print the cost we now hold for one item, per branch plus the group.
+async fn print_item_cost(pool: &sqlx::SqlitePool, upc: &str) -> anyhow::Result<()> {
     let rows: Vec<(i64, f64, String, f64)> = sqlx::query_as(
         "SELECT branch_id, ROUND(unit_cost, 4), source, ROUND(soh, 1) FROM item_cost \
          WHERE upc = ?1 ORDER BY branch_id",
     )
-    .bind(&corr.upc)
-    .fetch_all(&pool)
+    .bind(upc)
+    .fetch_all(pool)
     .await?;
     for (b, cost, src, soh) in rows {
         let label = if b == 0 { "GROUP ".to_string() } else { format!("branch {b:>2}") };
