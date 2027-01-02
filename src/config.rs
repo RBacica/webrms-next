@@ -41,6 +41,9 @@ pub struct SyncConfig {
     pub enabled: bool,
     #[serde(default)]
     pub source: String,
+    /// Connector poll cadence, in minutes — the smallest value is 1, i.e. every 60
+    /// seconds. The replication backstop on a store install reads the same key, so
+    /// shortening this shortens that too.
     #[serde(default = "default_poll")]
     pub poll_interval_minutes: u64,
     /// This install's identity (outbox origin_install + sync auth label).
@@ -94,7 +97,11 @@ impl Default for RoleConfig {
 fn default_host() -> String { "0.0.0.0".into() }
 fn default_port() -> u16 { 8080 }
 fn default_data_dir() -> String { "data".into() }
-fn default_poll() -> u64 { 15 }
+/// Every 60 seconds: the reports are read during trade, and a quarter of an hour
+/// means a manager looking at the day sees figures that are always most of an hour
+/// stale by the time they scroll. The poll is incremental and cheap; a tick that
+/// overruns the interval logs a warning rather than overlapping the next one.
+fn default_poll() -> u64 { 1 }
 fn default_role() -> String { "hos".into() }
 
 impl Default for AppConfig {

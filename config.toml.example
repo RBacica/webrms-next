@@ -23,7 +23,9 @@ connection_string = ""
 # Replication: enabled on clients (bos / remote-hos), disabled on the HoS.
 enabled = false
 source = ""            # HoS WebRMS-Next address, e.g. http://100.71.113.111:8080
-poll_interval_minutes = 15
+# Connector poll cadence, in minutes. Minimum 1, i.e. every 60 seconds. The
+# replication backstop on a store install reads this same key.
+poll_interval_minutes = 1
 # Unique identity for this install (outbox origin_install + sync routing).
 install_name = "local"
 # Snapshot fallback (5b): HMAC key used to sign/verify catalog snapshots.

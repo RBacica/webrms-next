@@ -219,7 +219,10 @@ async fn run_until(shutdown: impl std::future::Future<Output = ()> + Send + 'sta
     // Incremental pulls run on the poll interval (backstop); /api/sync/now forces a tick.
     if !cfg.database.connection_string.is_empty() {
         let conn = webrms_next::connector::hos::HosConnector::new(cfg.database.connection_string.clone());
-        let interval = std::time::Duration::from_secs(cfg.sync.poll_interval_minutes.max(1) * 60);
+        // One floor for the whole codebase: the replication backstop reads the same
+        // key, and a zero here would mean a poll loop spun as fast as it could.
+        let poll_secs = cfg.sync.poll_interval_minutes.max(1) * 60;
+        let interval = std::time::Duration::from_secs(poll_secs);
         let handle = webrms_next::poller::Poller::new(
             state.clone(),
             Box::new(conn),
@@ -229,7 +232,7 @@ async fn run_until(shutdown: impl std::future::Future<Output = ()> + Send + 'sta
         let poller_arc = handle.poller.clone();
         if let Ok(mut p) = state.poller.write() { *p = Some(handle); }
         tokio::spawn(async move { poller_arc.run().await });
-        tracing::info!("connector poller started (interval {}m)", cfg.sync.poll_interval_minutes);
+        tracing::info!("connector poller started (every {poll_secs}s)");
     } else {
         tracing::info!("standalone mode — no connector configured");
     }
