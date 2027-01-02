@@ -336,14 +336,17 @@ async fn insert_line(
 /// transactions: one source of truth, and the reporting rule below is visible here
 /// instead of being baked into a query on the POS.
 ///
-/// Two deliberate carry-overs from the old direct pull, because changing either
-/// would move historical figures:
-///   * the rule is `trans_status = 'C'` — voided lines are NOT filtered out, which
-///     is what the previous pull did;
-///   * `promo_price` was previously "the unit price of the first line applied"
-///     (it was never accumulated, so it depended on pull order). It is now the
-///     day's average unit price — deterministic, and the only definition that does
-///     not depend on the order rows arrived in.
+/// The rule is `trans_status = 'C'` — voided lines are NOT filtered out, which is
+/// what the previous direct pull did, and changing it would move historical
+/// figures.
+///
+/// `promo_price` is derived as the day's average unit price. It used to be "the
+/// unit price of the first line applied" (never accumulated, so it depended on the
+/// order rows arrived in), and the new definition is the only one that does not.
+/// Nothing reads the column — the promotions view prices a promo from its RBP
+/// condition, not from what it sold for — so this is a definition fix, not a
+/// figures fix. Left in place rather than dropped: it is part of the aggregate's
+/// shape and a sold-price basis is exactly what a promo review would want.
 async fn derive_sales_daily(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     from: &str,

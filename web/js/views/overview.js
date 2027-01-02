@@ -122,7 +122,7 @@ function overviewHtml(ov, ctx) {
     <span class="ov-seg" title="${basis ? `Stock value and GP use our receipt-derived cost: ${basis.receipted_pct.toFixed(1)}% of stock value rests on receipted layers, ${basis.master_pct.toFixed(1)}% on the POS master fallback (${basis.unreceipted_items} items with no usable receipt layer).${basis.corrected ? ` ${basis.corrected} receipt${basis.corrected === 1 ? "" : "s"} corrected locally, because Infinity cannot re-key a receipt.` : ""}` : ""}"><b>Stock</b> ${fmt$(st.retail_value ?? 0)} retail / GP ${fmt$(st.gp_value ?? 0)}${basis ? `<span class="muted"> · receipted ${basis.receipted_pct.toFixed(0)}%${basis.corrected ? ` · ${basis.corrected} corrected` : ""}</span>` : ""}</span>
     <span class="ov-seg"><b>Avg basket</b> ${fmt$(b.week7_avg ?? 0)} (7d) · ${(b.items_per_basket ?? 0).toFixed(1)} items/basket</span>
     <span class="ov-seg"><b class="${(st.stockout ?? 0) > 0 ? "bad" : "ok"}">${st.stockout ?? 0} stock-outs</b> · ${st.low_stock ?? 0} low</span>
-    <span class="ov-seg">GP incl scanback: <b>${(ov.gp_incl_scanback ?? 0).toFixed(1)}%</b></span>
+    <span class="ov-seg" title="Cost of sales is our receipt-derived basis, not the tills'.${ov.gp_cost_till ? ` The tills recorded ${fmt$(ov.gp_cost_till)} for the same 7 days against our ${fmt$(ov.gp_cost)}.` : ""}">GP incl scanback: <b>${(ov.gp_incl_scanback ?? 0).toFixed(1)}%</b></span>
   </div>`;
 
   const deptRows = (b.depts || []).map((x) => `<tr>

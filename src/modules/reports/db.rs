@@ -132,6 +132,12 @@ pub struct OverviewResponse {
     pub scanback_received: f64,
     /// gross profit incl. scanback uplift, for the 7-day window
     pub gp_incl_scanback: f64,
+    /// The cost behind `gp_incl_scanback` (our basis) and what the tills recorded
+    /// for the same 7 days. Carried so the headline GP can say which basis it is —
+    /// it is the first number anyone reads, and it moved by ~1.5 points the day the
+    /// reports switched.
+    pub gp_cost: f64,
+    pub gp_cost_till: f64,
 }
 
 #[derive(Debug, serde::Serialize, Clone, Default)]
@@ -205,6 +211,25 @@ async fn sum_window(pool: &SqlitePool, from: &str, to: &str, branch: Option<i64>
     }
     let row: (f64, f64, f64) = qb.build_query_as().fetch_one(pool).await?;
     Ok(row)
+}
+
+/// What the tills recorded for the same window `sum_window` covers. Never used in
+/// an arithmetic result — only to say how far our basis is from theirs.
+async fn sum_window_till(
+    pool: &SqlitePool,
+    from: &str,
+    to: &str,
+    branch: Option<i64>,
+) -> anyhow::Result<f64> {
+    let mut qb = sqlx::QueryBuilder::new(
+        "SELECT CAST(COALESCE(SUM(cost_till_amount), 0) AS REAL) \
+         FROM sales_daily WHERE sale_date >= ",
+    );
+    qb.push_bind(from).push(" AND sale_date < ").push_bind(to);
+    if let Some(b) = branch {
+        qb.push(" AND branch_id = ").push_bind(b);
+    }
+    Ok(qb.build_query_scalar().fetch_one(pool).await?)
 }
 
 async fn scanback_window(pool: &SqlitePool, from: &str, to: &str, branch: Option<i64>) -> anyhow::Result<f64> {
@@ -429,6 +454,8 @@ pub async fn overview(pool: &SqlitePool, branch: Option<i64>) -> anyhow::Result<
 
     // 7-day window for scanback + GP
     let (wk_gross, wk_cost, _) = sum_window(pool, &wk_from, &wk_to, branch).await?;
+    // Same window, same rows, the tills' own figure — for disclosure only.
+    let wk_cost_till = sum_window_till(pool, &wk_from, &wk_to, branch).await?;
     let scanback = scanback_window(pool, &wk_from, &wk_to, branch).await?;
     // GP% on the GST-EXCLUSIVE basis, matching branch_ranking(): revenue is
     // stored GST-inclusive, cost is not. Dividing by the inclusive figure
@@ -476,6 +503,8 @@ pub async fn overview(pool: &SqlitePool, branch: Option<i64>) -> anyhow::Result<
         },
         scanback_received: scanback,
         gp_incl_scanback,
+        gp_cost: wk_cost,
+        gp_cost_till: wk_cost_till,
     })
 }
 
