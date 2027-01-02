@@ -44,9 +44,10 @@ export async function render(el, { API, SERVER }) {
   let lastData = null;
   // Store-ranking state survives re-renders of #rp-results.
   let rankPeriod = "week"; // today | week | month | custom
-  // Which column the league table ranks by. Every column in the table is offered
-  // except "#", which is the ranking itself — see SORTS in runRanking.
-  let rankSort = "gross";
+  // Which column the league table ranks by — see SORTS in runRanking. Defaults to
+  // GP $: the headline figure anyone reads first ("Gross $" in the top stat) is for
+  // the group, and per store the useful question is what each one actually earned.
+  let rankSort = "gp_amt";
 
   const branchQ = () => {
     const b = $("rp-branch")?.value;
@@ -256,13 +257,12 @@ export async function render(el, { API, SERVER }) {
     const d = await API.get(
       `/api/reports/branch-ranking?from=${w.from}&to=${w.to}&compare_from=${w.cf}&compare_to=${w.ct}${branchQ()}`);
     const rows = (d.branches || []).slice();
-    // Every column can rank the table. `dir` is which end is interesting — a
-    // league table reads biggest-first, but a store name reads A to Z and the most
-    // recent sale reads newest-first. `missing` is where a blank cell sorts (a
-    // store with no trading has no GP% or avg sale; those belong at the bottom,
-    // not at the top because null beat a number).
+    // The columns "Rank by" offers. `dir` states which end is interesting rather
+    // than assuming: a league table reads biggest-first, but the worth of a change
+    // is a judgement, not a convention. `missing` is where a blank cell sorts — a
+    // store with no trading has no GP% or average sale, and an empty cell must not
+    // lead a descending column by being empty.
     const SORTS = {
-      store: { get: (r) => (r.name || "").toLowerCase(), dir: 1, missing: "" },
       gross: { get: (r) => r.gross_total || 0, dir: -1, missing: 0 },
       gp_amt: { get: (r) => r.gp_amt || 0, dir: -1, missing: 0 },
       gp_pct: { get: (r) => r.gp_pct, dir: -1, missing: -1e9 },
@@ -270,17 +270,12 @@ export async function render(el, { API, SERVER }) {
       avg_sale: { get: (r) => r.avg_sale, dir: -1, missing: -1e9 },
       units: { get: (r) => r.units || 0, dir: -1, missing: 0 },
       change: { get: (r) => r.change_pct, dir: -1, missing: -1e9 },
-      last_sale: { get: (r) => r.last_sale_date || "", dir: -1, missing: "" },
     };
-    const sort = SORTS[rankSort] || SORTS.gross;
-    const val = (r) => {
-      const v = sort.get(r);
-      return v == null ? sort.missing : v;
-    };
+    const sort = SORTS[rankSort] || SORTS.gp_amt;
     rows.sort((x, y) => {
-      const a = val(x), b = val(y);
-      const c = typeof a === "string" ? a.localeCompare(b) : a - b;
-      return c * sort.dir || x.branch_id - y.branch_id;
+      const a = sort.get(x) ?? sort.missing;
+      const b = sort.get(y) ?? sort.missing;
+      return (a - b) * sort.dir || x.branch_id - y.branch_id;
     });
     const max = Math.max(1, ...rows.map((r) => r.gross_total || 0));
     const best = rows.reduce((a, r) => (r.change_pct != null && (!a || r.change_pct > a.change_pct) ? r : a), null);
@@ -347,8 +342,7 @@ export async function render(el, { API, SERVER }) {
         <label class="muted">Rank by</label>
         <select id="rank-sort">
           ${[["gross", "Gross $"], ["gp_amt", "GP $"], ["gp_pct", "GP%"], ["txns", "Sales"],
-             ["avg_sale", "Avg sale"], ["units", "Units"], ["change", "vs prev"],
-             ["last_sale", "Last sale"], ["store", "Store"]]
+             ["avg_sale", "Avg sale"], ["units", "Units"], ["change", "vs prev"]]
             .map(([v, label]) =>
               `<option value="${v}"${rankSort === v ? " selected" : ""}>${label}</option>`).join("")}
         </select>
