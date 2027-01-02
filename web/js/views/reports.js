@@ -44,7 +44,9 @@ export async function render(el, { API, SERVER }) {
   let lastData = null;
   // Store-ranking state survives re-renders of #rp-results.
   let rankPeriod = "week"; // today | week | month | custom
-  let rankSort = "gross";  // gross | txns | gp
+  // Which column the league table ranks by. Every column in the table is offered
+  // except "#", which is the ranking itself — see SORTS in runRanking.
+  let rankSort = "gross";
 
   const branchQ = () => {
     const b = $("rp-branch")?.value;
@@ -254,10 +256,32 @@ export async function render(el, { API, SERVER }) {
     const d = await API.get(
       `/api/reports/branch-ranking?from=${w.from}&to=${w.to}&compare_from=${w.cf}&compare_to=${w.ct}${branchQ()}`);
     const rows = (d.branches || []).slice();
-    const key = rankSort === "txns" ? (r) => r.txns || 0
-      : rankSort === "gp" ? (r) => (r.gp_pct == null ? -999 : r.gp_pct)
-        : (r) => r.gross_total || 0;
-    rows.sort((x, y) => key(y) - key(x) || x.branch_id - y.branch_id);
+    // Every column can rank the table. `dir` is which end is interesting — a
+    // league table reads biggest-first, but a store name reads A to Z and the most
+    // recent sale reads newest-first. `missing` is where a blank cell sorts (a
+    // store with no trading has no GP% or avg sale; those belong at the bottom,
+    // not at the top because null beat a number).
+    const SORTS = {
+      store: { get: (r) => (r.name || "").toLowerCase(), dir: 1, missing: "" },
+      gross: { get: (r) => r.gross_total || 0, dir: -1, missing: 0 },
+      gp_amt: { get: (r) => r.gp_amt || 0, dir: -1, missing: 0 },
+      gp_pct: { get: (r) => r.gp_pct, dir: -1, missing: -1e9 },
+      txns: { get: (r) => r.txns, dir: -1, missing: -1e9 },
+      avg_sale: { get: (r) => r.avg_sale, dir: -1, missing: -1e9 },
+      units: { get: (r) => r.units || 0, dir: -1, missing: 0 },
+      change: { get: (r) => r.change_pct, dir: -1, missing: -1e9 },
+      last_sale: { get: (r) => r.last_sale_date || "", dir: -1, missing: "" },
+    };
+    const sort = SORTS[rankSort] || SORTS.gross;
+    const val = (r) => {
+      const v = sort.get(r);
+      return v == null ? sort.missing : v;
+    };
+    rows.sort((x, y) => {
+      const a = val(x), b = val(y);
+      const c = typeof a === "string" ? a.localeCompare(b) : a - b;
+      return c * sort.dir || x.branch_id - y.branch_id;
+    });
     const max = Math.max(1, ...rows.map((r) => r.gross_total || 0));
     const best = rows.reduce((a, r) => (r.change_pct != null && (!a || r.change_pct > a.change_pct) ? r : a), null);
 
@@ -322,9 +346,11 @@ export async function render(el, { API, SERVER }) {
         <span style="flex:1"></span>
         <label class="muted">Rank by</label>
         <select id="rank-sort">
-          <option value="gross"${rankSort === "gross" ? " selected" : ""}>Gross $</option>
-          <option value="txns"${rankSort === "txns" ? " selected" : ""}>Sales</option>
-          <option value="gp"${rankSort === "gp" ? " selected" : ""}>GP%</option>
+          ${[["gross", "Gross $"], ["gp_amt", "GP $"], ["gp_pct", "GP%"], ["txns", "Sales"],
+             ["avg_sale", "Avg sale"], ["units", "Units"], ["change", "vs prev"],
+             ["last_sale", "Last sale"], ["store", "Store"]]
+            .map(([v, label]) =>
+              `<option value="${v}"${rankSort === v ? " selected" : ""}>${label}</option>`).join("")}
         </select>
       </div>
       <div class="stats-row">
