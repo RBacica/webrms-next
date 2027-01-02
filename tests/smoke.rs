@@ -1172,6 +1172,7 @@ fn hos_sync(url: &str) -> webrms_next::config::SyncConfig {
         snapshot_key: String::new(),
         fallback_enabled: true,
         fallback_cooldown_minutes: 0,
+        full_catchup_minutes: 15,
     }
 }
 
@@ -1275,7 +1276,13 @@ async fn fallback_engages_on_dead_connector_and_preserves_local_rows() {
     let conn = HosConnector::new(
         "server=tcp:127.0.0.1,1;database=AKPOS;uid=x;pwd=y;encrypt=false;".into(),
     );
-    let handle = Poller::new(state.clone(), Box::new(conn), Duration::from_secs(3600), "new-hos".into());
+    let handle = Poller::new(
+        state.clone(),
+        Box::new(conn),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        "new-hos".into(),
+    );
 
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items").fetch_one(&*state.pool_arc()).await.unwrap();
     assert_eq!(before, 0, "client has no catalog yet (connector dead since boot)");

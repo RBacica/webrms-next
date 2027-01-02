@@ -223,16 +223,22 @@ async fn run_until(shutdown: impl std::future::Future<Output = ()> + Send + 'sta
         // key, and a zero here would mean a poll loop spun as fast as it could.
         let poll_secs = cfg.sync.poll_interval_minutes.max(1) * 60;
         let interval = std::time::Duration::from_secs(poll_secs);
+        // The full tick's cadence, floored at the light one: a full interval shorter
+        // than the poll interval would just mean every tick is full.
+        let full_secs = (cfg.sync.full_catchup_minutes.max(1) * 60).max(poll_secs);
         let handle = webrms_next::poller::Poller::new(
             state.clone(),
             Box::new(conn),
             interval,
+            std::time::Duration::from_secs(full_secs),
             "new-hos".to_string(),
         );
         let poller_arc = handle.poller.clone();
         if let Ok(mut p) = state.poller.write() { *p = Some(handle); }
         tokio::spawn(async move { poller_arc.run().await });
-        tracing::info!("connector poller started (every {poll_secs}s)");
+        tracing::info!(
+            "connector poller started (light tick every {poll_secs}s, full tick every {full_secs}s)"
+        );
     } else {
         tracing::info!("standalone mode — no connector configured");
     }

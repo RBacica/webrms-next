@@ -59,11 +59,24 @@ pub struct SyncConfig {
     /// Min minutes between fallback attempts while the connector stays dead.
     #[serde(default = "default_fallback_cooldown")]
     pub fallback_cooldown_minutes: u64,
+    /// How often the poll runs its *full* tick, in minutes.
+    ///
+    /// The poll has two shapes. The light one — reference, items, payments/hourly,
+    /// the sales window, basket and item cost — runs on `poll_interval_minutes` and
+    /// keeps the trading picture current. The full one adds stock, receipts, AP,
+    /// promos, the price book and the wide sales window, which is most of the work
+    /// and none of it changes minute to minute. Measured on the live instance: light
+    /// ~36s, full ~62s, so a 60s interval can carry the light tick and not the full
+    /// one. This is the cadence everything except the trading data runs at — the
+    /// same cadence it ran at when the whole poll was 15 minutes.
+    #[serde(default = "default_full_catchup")]
+    pub full_catchup_minutes: u64,
 }
 
 fn default_install() -> String { "local".into() }
 fn default_fallback_enabled() -> bool { true }
 fn default_fallback_cooldown() -> u64 { 15 }
+fn default_full_catchup() -> u64 { 15 }
 
 impl Default for SyncConfig {
     /// Programmatic default matches the serde defaults used when parsing
@@ -78,6 +91,7 @@ impl Default for SyncConfig {
             snapshot_key: String::new(),
             fallback_enabled: default_fallback_enabled(),
             fallback_cooldown_minutes: default_fallback_cooldown(),
+            full_catchup_minutes: default_full_catchup(),
         }
     }
 }

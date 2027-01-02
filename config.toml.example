@@ -24,8 +24,13 @@ connection_string = ""
 enabled = false
 source = ""            # HoS WebRMS-Next address, e.g. http://100.71.113.111:8080
 # Connector poll cadence, in minutes. Minimum 1, i.e. every 60 seconds. The
-# replication backstop on a store install reads this same key.
+# replication backstop on a store install reads this same key. This is the *light*
+# tick: reference, items, payments/hourly, the recent sales window, basket, item cost.
 poll_interval_minutes = 1
+# How often the *full* tick runs, in minutes: the light tick plus stock, receipts,
+# AP, promos, the price book and the wide sales window. Measured at ~36s light and
+# ~62s full, so a 60s interval carries the light tick and not the full one.
+full_catchup_minutes = 15
 # Unique identity for this install (outbox origin_install + sync routing).
 install_name = "local"
 # Snapshot fallback (5b): HMAC key used to sign/verify catalog snapshots.
