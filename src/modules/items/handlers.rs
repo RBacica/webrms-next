@@ -13,6 +13,8 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::flags;
+
 use crate::modules::items::{db, etl};
 use crate::state::SharedState;
 
@@ -25,6 +27,11 @@ pub fn routes() -> axum::Router<SharedState> {
         .route("/api/items/clone", axum::routing::post(clone))
         .route("/api/items/etl", axum::routing::post(etl_patch))
         .route("/api/items/patch/{name}", axum::routing::get(patch_file))
+        .route("/api/items/flags", axum::routing::get(flags))
+        .route("/api/items/flags/summary", axum::routing::get(flags_summary))
+        .route("/api/items/flags/dismissed", axum::routing::get(flags_dismissed))
+        .route("/api/items/flags/dismiss", axum::routing::post(flags_dismiss))
+        .route("/api/items/flags/undismiss", axum::routing::post(flags_undismiss))
 }
 
 #[derive(Deserialize)]
@@ -225,6 +232,137 @@ fn item_row(item: &db::ItemRow, inactive: bool) -> etl::EtlRow {
         pack_size: Some(item.pack_units),
         price1: Some(item.price1),
         inactive: Some(inactive || !item.is_active),
+    }
+}
+
+// ── flagged items (the Stock worklist) ────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct FlagQuery {
+    pub kind: Option<String>,
+    pub min: Option<f64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct DismissBody {
+    pub kind: String,
+    pub key: String,
+    pub note: Option<String>,
+    pub snooze_days: Option<i64>,
+    #[serde(default)]
+    pub operator: String,
+}
+
+/// `GET /api/items/flags?kind=cost|dup|price&min=&limit=`
+///
+/// `min` is the gap (cost), GP fraction (price); ignored for dup. Defaults come from
+/// `flags::DEFAULT_*`, which is the single place the decisions L2/L3 live.
+async fn flags(State(state): State<SharedState>, Query(q): Query<FlagQuery>) -> impl IntoResponse {
+    let pool = state.pool_arc();
+    let kind = q.kind.unwrap_or_else(|| "cost".into());
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let res = match kind.as_str() {
+        "cost" => flags::cost_flags(&pool, q.min.unwrap_or(flags::DEFAULT_COST_PCT), limit).await,
+        "dup" => flags::dup_flags(&pool, limit).await,
+        "price" => flags::price_flags(&pool, q.min.unwrap_or(flags::DEFAULT_MIN_GP), limit).await,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unknown kind '{other}' (cost|dup|price)") })),
+            )
+        }
+    };
+    match res {
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(json!({ "kind": kind, "count": rows.len(), "rows": rows })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{e}") })),
+        ),
+    }
+}
+
+async fn flags_summary(State(state): State<SharedState>) -> impl IntoResponse {
+    match flags::summary(&*state.pool_arc()).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{e}") })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DismissedQuery {
+    pub kind: Option<String>,
+}
+
+async fn flags_dismissed(
+    State(state): State<SharedState>,
+    Query(q): Query<DismissedQuery>,
+) -> impl IntoResponse {
+    let kind = q.kind.unwrap_or_else(|| "cost".into());
+    match flags::dismissed_list(&*state.pool_arc(), &kind).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{e}") })),
+        ),
+    }
+}
+
+/// Dismissing is a judgement about what to work on, not an edit to the POS, but it is
+/// still an action that hides work from everyone — so it is author-gated like an edit.
+async fn flags_dismiss(
+    State(state): State<SharedState>,
+    Json(body): Json<DismissBody>,
+) -> impl IntoResponse {
+    if !state.config_author() {
+        return forbidden();
+    }
+    let install = state.cfg.sync.install_name.clone();
+    let operator = if body.operator.is_empty() { install } else { body.operator };
+    match flags::dismiss(
+        &*state.pool_arc(),
+        &body.kind,
+        &body.key,
+        &operator,
+        None,
+        body.note.as_deref(),
+        body.snooze_days,
+    )
+    .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "kind": body.kind, "key": body.key })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{e}") })),
+        ),
+    }
+}
+
+async fn flags_undismiss(
+    State(state): State<SharedState>,
+    Json(body): Json<DismissBody>,
+) -> impl IntoResponse {
+    if !state.config_author() {
+        return forbidden();
+    }
+    match flags::undismiss(&*state.pool_arc(), &body.kind, &body.key).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "kind": body.kind, "key": body.key })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{e}") })),
+        ),
     }
 }
 

@@ -158,7 +158,20 @@ export async function render(el, { API, SERVER }) {
   $("it-search").onclick = doSearch;
   $("it-q").onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
   $("it-inactive").onchange = doSearch;
-  doSearch();
+  await doSearch();
+  // A flagged item hands off to this view. The router carries only a view name, so the
+  // UPC travels through sessionStorage: arrive, search it, forget it — otherwise it
+  // would re-search on every later visit to Items.
+  try {
+    const focus = sessionStorage.getItem("webrms.items.focus");
+    if (focus) {
+      sessionStorage.removeItem("webrms.items.focus");
+      $("it-q").value = focus;
+      await doSearch();
+    }
+  } catch (e) {
+    /* private mode, or no hand-off: nothing to do */
+  }
 }
 function esc(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
 function download(name, content, type) {

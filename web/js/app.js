@@ -18,16 +18,16 @@ const API = {
   },
 };
 
-const VIEWS = ["overview", "reports", "items", "ordering", "stocktake", "payables", "promotions", "incoming"];
+const VIEWS = ["overview", "reports", "items", "flagged", "ordering", "stocktake", "payables", "promotions", "incoming"];
 const VIEW_LABELS = {
-  overview: "Overview", reports: "Reports", items: "Items", ordering: "Ordering", stocktake: "Stocktake",
+  overview: "Overview", reports: "Reports", items: "Items", flagged: "Flagged", ordering: "Ordering", stocktake: "Stocktake",
   payables: "Payables", promotions: "Promotions", incoming: "Incoming PO",
 };
 // Grouped navigation (Q5). Every view stays one click away; the grouping is
 // what keeps eight sections readable in a rail.
 const NAV_GROUPS = [
   { label: "Sales", views: ["overview", "reports"] },
-  { label: "Stock", views: ["items", "ordering", "stocktake", "incoming"] },
+  { label: "Stock", views: ["items", "flagged", "ordering", "stocktake", "incoming"] },
   { label: "Admin", views: ["payables", "promotions"] },
 ];
 
@@ -35,7 +35,7 @@ let SERVER = { mode: "standalone", branch: null, author: false };
 let currentView = "overview";
 // Bump APP_VER on every web/ deploy — it versions the dynamic view imports so
 // a browser can never run a stale cached view module against new HTML.
-const APP_VER = 32;
+const APP_VER = 33;
 
 async function loadMeta() {
   try {

@@ -1971,3 +1971,223 @@ async fn a_receipt_cost_correction_is_used_and_stands_down_if_the_source_changes
     .await;
     let _ = app;
 }
+
+// ── flagged items (Stock → Flagged) ───────────────────────────────────────────
+
+/// Seed one item on the test supplier (7) in department 10.
+async fn flag_item(pool: &sqlx::SqlitePool, upc: &str, desc: &str, cost: f64, price1: f64, prod: &str) {
+    sqlx::query(
+        "INSERT INTO items (upc, description, cost, price1, supplier_id, supplier_prod_code, \
+                            department_id, is_active, source) \
+         VALUES (?, ?, ?, ?, 7, ?, 10, 1, 'seed')",
+    )
+    .bind(upc)
+    .bind(desc)
+    .bind(cost)
+    .bind(price1)
+    .bind(prod)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn flag_receipt(pool: &sqlx::SqlitePool, id: i64, upc: &str, qty: f64, unit_cost: f64, logged: &str) {
+    sqlx::query(
+        "INSERT INTO receipts (id, branch_id, trans_no, station, trans_type, total_cost, logged) \
+         VALUES (?, 2, ?, 1, 'G', ?, ?)",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(qty * unit_cost)
+    .bind(logged)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO receipt_lines (receipt_id, upc, quantity, unit_cost, ext_cost) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(upc)
+    .bind(qty)
+    .bind(unit_cost)
+    .bind(qty * unit_cost)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn flag_cost(pool: &sqlx::SqlitePool, upc: &str, cost: f64) {
+    sqlx::query(
+        "INSERT INTO item_cost (upc, branch_id, unit_cost, source, soh, computed_at) \
+         VALUES (?, 2, ?, 'seed', 1.0, '2027-01-02 09:00:00')",
+    )
+    .bind(upc)
+    .bind(cost)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The worklist: three kinds behind one endpoint, evidence on the rows, and a
+/// dismissal that really takes the row out of the list (and can be undone).
+#[tokio::test]
+async fn flagged_items_lists_each_kind_and_a_dismissal_removes_the_row() {
+    let (app, _tmp) = seed_app_with(|pool| {
+        Box::pin(async move {
+            sqlx::query("INSERT INTO branches (id, name, is_ho) VALUES (1, 'HoS', 1), (2, 'BoS', 0)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO departments (id, name, target_margin) VALUES (10, 'Test Dept', 25.0)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO suppliers (id, code, name) VALUES (7, '007', 'Test Supplier')")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // a duplicate pair: same supplier, same product code, same description
+            flag_item(&pool, "1111111111111", "TEST GIN 200ML", 10.0, 24.99, "PACK-9").await;
+            flag_item(&pool, "2222222222222", "TEST GIN 200ML", 10.0, 24.99, "PACK-9").await;
+            // a receipt 2.00x the set cost: a pack shape, not a real error
+            flag_item(&pool, "3333333333333", "TEST PACK SPIRIT", 50.0, 99.99, "PACK-1").await;
+            flag_receipt(&pool, 9001, "3333333333333", 2.0, 100.0, "2027-01-01 10:00:00").await;
+            flag_cost(&pool, "3333333333333", 100.0).await;
+            // a receipt 4.5x the set cost on a bigger quantity: a real error, top of list
+            flag_item(&pool, "4444444444444", "TEST MISKEYED SPIRIT", 10.0, 99.99, "MIS-1").await;
+            flag_receipt(&pool, 9002, "4444444444444", 6.0, 45.0, "2027-01-01 11:00:00").await;
+            flag_cost(&pool, "4444444444444", 45.0).await;
+            // an item priced too close to its cost, with sales in the window
+            flag_item(&pool, "5555555555555", "TEST THIN MARGIN", 21.0, 25.0, "THIN-1").await;
+            flag_cost(&pool, "5555555555555", 21.0).await;
+            sqlx::query(
+                "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue) \
+                 VALUES (2, '5555555555555', date('now','-2 days'), 10.0, 250.0)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            // a priced-below-cost item must NOT appear: that is a different problem
+            flag_item(&pool, "6666666666666", "TEST BELOW COST", 30.0, 20.0, "UNDER-1").await;
+            flag_cost(&pool, "6666666666666", 30.0).await;
+            sqlx::query(
+                "INSERT INTO sales_daily (branch_id, upc, sale_date, units, revenue) \
+                 VALUES (2, '6666666666666', date('now','-2 days'), 5.0, 100.0)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        })
+    })
+    .await;
+
+    // ── cost ──────────────────────────────────────────────────────────────────
+    let (st, body) = get(&app, "/api/items/flags?kind=cost&min=0.05").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rows = v["rows"].as_array().unwrap();
+    let upcs: Vec<&str> = rows.iter().map(|r| r["upc"].as_str().unwrap()).collect();
+    assert!(upcs.contains(&"4444444444444"), "the miskeyed item is flagged: {upcs:?}");
+    assert!(upcs.contains(&"3333333333333"), "the pack-priced item is flagged: {upcs:?}");
+    assert_eq!(
+        rows[0]["upc"].as_str().unwrap(),
+        "4444444444444",
+        "worst cash impact first: 6 x 35 beats 2 x 50"
+    );
+    let miskeyed = rows.iter().find(|r| r["upc"] == "4444444444444").unwrap();
+    assert_eq!(miskeyed["pack_ratio_like"], serde_json::json!(false), "4.5x is not a pack");
+    assert_eq!(miskeyed["impact"], serde_json::json!(210.0), "6 x (45-10)");
+    assert_eq!(miskeyed["corrected"], serde_json::json!(false));
+    let packed = rows.iter().find(|r| r["upc"] == "3333333333333").unwrap();
+    assert_eq!(packed["pack_ratio_like"], serde_json::json!(true), "2.00x is a pack shape");
+    assert_eq!(packed["last_receipt"], serde_json::json!("2027-01-01"), "evidence, not just a claim");
+
+    // the threshold means what it says: a 100% floor is exclusive, so the exactly-2x
+    // pack drops out and only the 4.5x miskey stays
+    let (_, narrow) = get(&app, "/api/items/flags?kind=cost&min=1.0").await;
+    let n: serde_json::Value = serde_json::from_str(&narrow).unwrap();
+    let only: Vec<&str> = n["rows"].as_array().unwrap().iter().map(|r| r["upc"].as_str().unwrap()).collect();
+    assert_eq!(only, vec!["4444444444444"], "floor is exclusive at exactly 100%");
+
+    // ── dup ───────────────────────────────────────────────────────────────────
+    let (st, body) = get(&app, "/api/items/flags?kind=dup").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let groups = v["rows"].as_array().unwrap();
+    let g = groups
+        .iter()
+        .find(|g| g["key"] == "1111111111111|2222222222222")
+        .expect("the pair is grouped, and the key is order-independent");
+    assert_eq!(g["rank"], serde_json::json!("high"), "product code and description agree");
+    assert_eq!(g["count"], serde_json::json!(2));
+    let ev = g["items"].as_array().unwrap();
+    assert_eq!(ev.len(), 2);
+    assert!(ev[0]["description"].as_str().unwrap().contains("TEST GIN"));
+    assert!(ev[0].get("soh").is_some(), "each candidate carries its evidence");
+    assert!(ev[0].get("last_sale").is_some());
+
+    // ── price ─────────────────────────────────────────────────────────────────
+    let (st, body) = get(&app, "/api/items/flags?kind=price&min=0.2").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rows = v["rows"].as_array().unwrap();
+    let thin = rows
+        .iter()
+        .find(|r| r["upc"] == "5555555555555")
+        .expect("3.4% GP is under the 20% target");
+    // (25.00/1.15 - 21.00) / (25.00/1.15) = 3.4% on the GST-exclusive basis
+    let gp = thin["gp_pct"].as_f64().unwrap();
+    assert!((gp - 3.4).abs() < 0.2, "ex-GST GP, got {gp}");
+    let inclusive: f64 = (25.0 - 21.0) / 25.0 * 100.0;
+    assert!((inclusive - 16.0).abs() < 0.01, "the inclusive figure would have read {inclusive}");
+    assert_eq!(thin["dept_target"], serde_json::json!(25.0), "the POS's own target margin");
+    assert!(thin["dept_median"].is_number(), "and the department's median for context");
+    assert_eq!(thin["gp_30d"], serde_json::json!(7.39), "10 units x (21.739 - 21.0)");
+    let under = rows.iter().find(|r| r["upc"] == "6666666666666");
+    assert!(under.is_none(), "priced below cost is excluded, not ranked");
+
+    // ── one bad kind, and the counts ──────────────────────────────────────────
+    let (st, body) = get(&app, "/api/items/flags?kind=wat").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unknown kind"), "{body}");
+
+    let (st, body) = get(&app, "/api/items/flags/summary").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(s["cost"]["count"].as_i64().unwrap() >= 2, "{s}");
+    assert_eq!(s["dup"]["count"], serde_json::json!(1), "{s}");
+    assert_eq!(s["price"]["count"], serde_json::json!(1), "{s}");
+
+    // ── dismissal: it leaves the list, is recorded, and can be undone ─────────
+    let (st, body) = post(
+        &app,
+        "/api/items/flags/dismiss",
+        r#"{"kind":"cost","key":"4444444444444","note":"check with supplier"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (_, body) = get(&app, "/api/items/flags?kind=cost&min=0.05").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let upcs: Vec<&str> = v["rows"].as_array().unwrap().iter().map(|r| r["upc"].as_str().unwrap()).collect();
+    assert!(!upcs.contains(&"4444444444444"), "dismissed: {upcs:?}");
+    assert!(upcs.contains(&"3333333333333"), "the others stay: {upcs:?}");
+
+    let (_, body) = get(&app, "/api/items/flags/dismissed?kind=cost").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rec = v.as_array().unwrap().iter().find(|r| r["key"] == "4444444444444").unwrap();
+    assert_eq!(rec["active"], serde_json::json!(true));
+    assert!(rec["note"].as_str().unwrap().contains("supplier"), "why is recorded: {body}");
+
+    let (st, body) = post(&app, "/api/items/flags/undismiss", r#"{"kind":"cost","key":"4444444444444"}"#).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (_, body) = get(&app, "/api/items/flags?kind=cost&min=0.05").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let upcs: Vec<&str> = v["rows"].as_array().unwrap().iter().map(|r| r["upc"].as_str().unwrap()).collect();
+    assert!(upcs.contains(&"4444444444444"), "undone: {upcs:?}");
+
+    let _ = app;
+}
+
